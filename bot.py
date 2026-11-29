@@ -65,6 +65,9 @@ USER_ID_MAP = {
     6298329418: "Kenneth",
 }
 
+# Map roster name to Telegram user info for mention purposes {roster_name: {"id": user_id, "username": username}}
+ROSTER_USER_INFO = {}
+
 # Attendance Status Options
 STATUS_CONFIG = {
     "PRESENT":  {"emoji": "🟢", "category": "present"},
@@ -119,9 +122,12 @@ def save_monthly_records():
 monthly_records = load_monthly_records()
 
 def resolve_roster_name(user) -> str | None:
-    """Matches a Telegram user to one of the 15 roster names. Returns None if not in roster."""
+    """Matches a Telegram user to one of the 15 roster names. Also caches user IDs and usernames."""
     if user.id in USER_ID_MAP:
-        return USER_ID_MAP[user.id]
+        roster_name = USER_ID_MAP[user.id]
+        # Cache user info for mention
+        ROSTER_USER_INFO[roster_name] = {"id": user.id, "username": user.username}
+        return roster_name
 
     full_name = f"{user.first_name or ''} {user.last_name or ''}".strip().lower()
     username = (user.username or "").strip().lower()
@@ -135,8 +141,8 @@ def resolve_roster_name(user) -> str | None:
             or target in compact_name
             or (username and (target in username or target in compact_user))
         ):
-            # Cache matched ID for faster lookup during this session
             USER_ID_MAP[user.id] = roster_name
+            ROSTER_USER_INFO[roster_name] = {"id": user.id, "username": user.username}
             return roster_name
 
     return None
@@ -632,6 +638,50 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
+# New function: Voting Reminder 15 mins before summary
+async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE):
+    """Sends a ping reminder to those who have not voted 15 minutes before the summary."""
+    now_sgt = datetime.now(SGT)
+    chat_id = TARGET_CHAT_ID
+
+    # Determine the date of poll we are reminding for
+    poll_dt = current_poll_date or now_sgt.date()
+    # Identify non-responders
+    responded_names = set(attendance_records.keys())
+    non_responders = [name for name in ROSTER if name not in responded_names]
+
+    if not non_responders:
+        return  # No reminder needed if everyone voted
+
+    # Build mention strings
+    mentions = []
+    for name in non_responders:
+        user_info = ROSTER_USER_INFO.get(name)
+        if user_info:
+            if user_info["username"]:
+                # Escape underscore in username for MarkdownV2
+                username = user_info["username"].replace("_", "\\_")
+                mentions.append(f"@{username}")
+            else:
+                mentions.append(f"[{name}](tg://user?id={user_info['id']})")
+        else:
+            mentions.append(f"`{name}`")
+
+    reminder_text = (
+        f"⚠️ **Reminder:** Attendance poll will close in 15 minutes!\n"
+        f"Please submit your attendance status if you haven't yet:\n"
+        + ", ".join(mentions)
+    )
+
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=reminder_text,
+            parse_mode="MarkdownV2"
+        )
+    except Exception as e:
+        print(f"Failed to send reminder: {e}")
+
 # 3. Command Handlers
 async def test_poll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Manual trigger for poll message: /poll or /testpoll"""
@@ -663,6 +713,13 @@ def main():
 
     # Production Scheduler
     scheduler = AsyncIOScheduler(timezone=SGT)
+
+    # 0. Reminder ping 15 minutes before summary at 7:15 AM SGT (Monday-Friday)
+    scheduler.add_job(
+        send_voting_reminder,
+        CronTrigger(day_of_week='mon,tue,wed,thu,fri', hour=7, minute=15, timezone=SGT),
+        kwargs={'context': app}
+    )
 
     # 1. Automatic Poll dispatch at 7:30 PM SGT (Sunday through Thursday nights)
     scheduler.add_job(
