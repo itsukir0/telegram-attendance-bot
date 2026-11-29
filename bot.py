@@ -3,6 +3,7 @@ import io
 import csv
 import html
 import json
+import random
 import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -485,9 +486,9 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
             "   • Book block leave/courses once: <code>/leave 2026-12-01 to 2026-12-05 OS</code> (cancel via <code>/cancelleave</code>).\n\n"
             "5. <b>Post-7:30 AM Late Cutoff &amp; Admin Override (<code>/mark</code>)</b>\n"
             "   • Tapping <b>PRESENT</b> after 7:30 AM auto-logs as <b>Late (with timestamp)</b> and notifies the group.\n\n"
-            "6. <b>ORD Countdown &amp; Month-End \"Chao Keng\" Awards</b>\n"
+            "6. <b>ORD Countdown &amp; Month-End Awards</b>\n"
             "   • Set your ORD date with <code>/setord YYYY-MM-DD</code> and view the leaderboard anytime via <code>/ord</code> or the <b>🎖️ ORD Countdown</b> button.\n"
-            "   • At the end of every month, the bot auto-generates the CSV sheet and crowns both the <b>100% On-Time Legends</b> and the <b>Chao Keng King</b>!"
+            "   • At the end of every month, the bot auto-generates the CSV sheet and crowns the <b>100% Ironman Legends</b>, the <b>Chao Keng King</b>, and the <b>Ghost of the Month</b>!"
         )
         try:
             await context.bot.send_message(
@@ -653,7 +654,7 @@ def build_ord_leaderboard_text() -> str:
     return "\n".join(lines)
 
 def build_month_end_awards_text(target_dt: datetime) -> str:
-    """Builds the playful month-end Top Attendance vs. Chao Keng King awards summary."""
+    """Builds the extra-sarcastic month-end awards with rotating random joke pools for every category."""
     month_key = target_dt.strftime("%Y-%m")
     month_label = target_dt.strftime("%B %Y")
     month_data = monthly_records.get(month_key, {})
@@ -662,7 +663,9 @@ def build_month_end_awards_text(target_dt: datetime) -> str:
         return ""
 
     perfect_legends = []
-    chao_keng_scores = []  # (total_skive_score, mc_rso_rsi_days, late_days, nr_days, name)
+    chao_keng_list = []   # (med_days, name) -> Purely MC / RSO / RSI
+    ghost_list = []       # (nr_days, name)  -> Purely NO RESPONSE
+    late_list = []        # (late_days, name) -> Purely Late
 
     for person in ROSTER:
         present_days = 0
@@ -694,41 +697,134 @@ def build_month_end_awards_text(target_dt: datetime) -> str:
             continue
 
         if late_days == 0 and nr_days == 0 and med_days == 0:
-            perfect_legends.append(f"`{person}` ({present_days}d present)")
+            perfect_legends.append(f"`{person}` ({present_days}d)")
 
-        # Chao Keng score: MC/RSO/RSI = 2 pts, Late = 1 pt, No Response = 1 pt
-        skive_pts = (med_days * 2) + late_days + nr_days
-        if skive_pts > 0:
-            chao_keng_scores.append((skive_pts, med_days, late_days, nr_days, person))
+        if med_days > 0:
+            chao_keng_list.append((med_days, person))
+        if nr_days > 0:
+            ghost_list.append((nr_days, person))
+        if late_days > 0:
+            late_list.append((late_days, person))
 
-    chao_keng_scores.sort(key=lambda x: (-x[0], -x[1], -x[2]))
+    chao_keng_list.sort(key=lambda x: (-x[0], x[1]))
+    ghost_list.sort(key=lambda x: (-x[0], x[1]))
+    late_list.sort(key=lambda x: (-x[0], x[1]))
+
+    # Random joke pools for every single category
+    ironman_success_pool = [
+        "_Zero MCs, zero lates, zero ghosting. Please collect your Good Citizen Award at the gate._ 🫡",
+        "_Do you guys even know where the polyclinic is, or are you built different?_ 🦾",
+        "_Single-handedly carrying the entire section's attendance rate._ 🏆",
+        "_Immune system powered by sheer willpower and kopi peng._ ☕",
+    ]
+
+    ironman_empty_pool = [
+        "_0 survivors. Truly an inspiration to future generations._ 💀",
+        "_Not a single survivor left standing. World-class section._ 🪦",
+        "_Everyone took at least one L this month. Better luck next month!_ 😅",
+    ]
+
+    chao_keng_podium = [
+        "🥇 *CHAO KENG KING*",
+        "🥈 *MINISTER OF MC*",
+        "🥉 *APPRENTICE SKIVER*",
+    ]
+
+    chao_keng_pools = [
+        # 1st Place Pool
+        [
+            "🏥 _Polyclinic Platinum Member — the MO already pre-signs his MC before he even sits down._",
+            "🚑 _Single-handedly keeping SingHealth's GDP alive this month._",
+            "👑 _Undefeated. Even the polyclinic queue number machine greets him by name._",
+            "💉 _His HealthHub app has more check-ins than his actual attendance._",
+        ],
+        # 2nd Place Pool
+        [
+            "💊 _Collecting MCs like Pokémon cards. One more and he unlocks a free Panadol hamper._",
+            "🩺 _So close to the throne, yet so far. Needs 2 more headaches next month._",
+            "📋 _Knows the MO's lunch break timing better than his own timetable._",
+            "🤒 _Silver medalist in tactical illness — still practicing for the gold._",
+        ],
+        # 3rd Place Pool
+        [
+            "🩹 _Still in training, but showing strong potential for next month's polyclinic speedrun._",
+            "🌡️ _Bronze medalist in the art of strategic MC. Respectable effort._",
+            "🧪 _Just warming up. Watch out for his comeback tour next month._",
+            "🩹 _Rookie numbers compared to 1st place, but a solid podium finish._",
+        ],
+    ]
+
+    zero_mc_pool = [
+        "_Zero MCs all month — did SingHealth servers go down?!_ 🙌",
+        "_Not a single MC taken! Did everyone suddenly become immortal?_ 🦸",
+        "_Polyclinic doctors wondering where everybody went this month._ 🎉",
+    ]
+
+    ghost_roast_pool = [
+        "_Allergic to clicking 1 button before 7:30 AM. Someone send a search party to check his pulse._",
+        "_Uses Telegram strictly for decoration. Thumbs stop functioning every morning._",
+        "_Witness Protection Program MVP — nobody knows if he's awake until 8:00 AM._",
+        "_Phone permanently on Airplane Mode from 7:30 PM to 7:31 AM._",
+    ]
+
+    zero_ghost_pool = [
+        "_Everyone actually used their thumbs this month! Unbelievable!_ 🎉",
+        "_Zero ghosts! Nobody went MIA before 7:30 AM!_ 👏",
+        "_100% voting discipline — even the chronic sleepers remembered to click!_ 🙌",
+    ]
+
+    late_roast_pool = [
+        "_Treats 7:30 AM like a flexible advisory guideline. Phone alarm fighting for its life every morning._",
+        "_Set 15 alarms and still lost to the snooze button._",
+        "_Operates strictly on his own timezone (GMT +30 minutes)._",
+        "_Wakes up at 7:31 AM just to test if the bot's Late detector still works._",
+    ]
 
     lines = [
         f"🏅 *MONTHLY ATTENDANCE AWARDS — {month_label.upper()}*",
         f"═══════════════════════════\n",
-        f"🏆 *100% IRONMAN / ZERO-CHAO-KENG LEGENDS:*",
+        f"🏆 *100% IRONMAN LEGENDS (WAYANG / TRYHARD DIVISION):*",
     ]
 
     if perfect_legends:
         lines.append("    └ " + ", ".join(perfect_legends))
+        lines.append(f"    {random.choice(ironman_success_pool)}")
     else:
-        lines.append("    └ _Nobody survived the month unscathed_ 💀")
+        lines.append(f"    └ {random.choice(ironman_empty_pool)}")
 
-    lines.append("\n👑 *CHAO KENG HALL OF FAME (TOP SKIVERS):*")
-    if chao_keng_scores:
-        medals = ["🥇", "🥈", "🥉"]
-        for i, (pts, med_d, late_d, nr_d, name) in enumerate(chao_keng_scores[:3]):
-            tag = " *(CHAO KENG KING)*" if i == 0 else ""
-            breakdown_parts = []
-            if med_d:
-                breakdown_parts.append(f"{med_d} MC/RSO/RSI")
-            if late_d:
-                breakdown_parts.append(f"{late_d} Late")
-            if nr_d:
-                breakdown_parts.append(f"{nr_d} No Response")
-            lines.append(f"  {medals[i]} *{name}*{tag} — {', '.join(breakdown_parts)}")
+    # 1. Purely MC / RSO / RSI
+    lines.append("\n👑 *CHAO KENG HALL OF FAME (MC / RSO / RSI):*")
+    if chao_keng_list:
+        for i, (med_d, name) in enumerate(chao_keng_list[:3]):
+            chosen_roast = random.choice(chao_keng_pools[i])
+            lines.append(
+                f"{chao_keng_podium[i]}: *{name}* ({med_d} MC/RSO/RSI days)\n"
+                f"    └ {chosen_roast}"
+            )
     else:
-        lines.append("    └ _Zero MCs, zero lates — miracle month!_ 🙌")
+        lines.append(f"    └ {random.choice(zero_mc_pool)}")
+
+    # 2. Purely NO RESPONSE (MIA / Ghost)
+    lines.append("\n👻 *MISSING IN ACTION / GHOST AWARD (NO RESPONSE):*")
+    if ghost_list:
+        top_ghost_days, top_ghost_name = ghost_list[0]
+        others = [f"`{n}` ({d}x)" for d, n in ghost_list[1:3]]
+        lines.append(
+            f"💀 *CHIEF PARANORMAL OFFICER:* *{top_ghost_name}* ({top_ghost_days}x MIA)\n"
+            f"    └ {random.choice(ghost_roast_pool)}"
+        )
+        if others:
+            lines.append(f"    └ *Fellow Ghosts:* {', '.join(others)}")
+    else:
+        lines.append(f"    └ {random.choice(zero_ghost_pool)}")
+
+    # 3. Bonus shoutout if anyone was Late
+    if late_list:
+        top_late_days, top_late_name = late_list[0]
+        lines.append(
+            f"\n⏰ *NATIONAL SNOOZE BUTTON CHAMPION:* *{top_late_name}* ({top_late_days}x Late)\n"
+            f"    └ {random.choice(late_roast_pool)}"
+        )
 
     return "\n".join(lines)
 
@@ -810,7 +906,7 @@ async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime
         )
 
 async def check_and_send_month_end_report(context: ContextTypes.DEFAULT_TYPE):
-    """Runs daily at 6:00 PM SGT; sends finalized monthly CSV & Chao Keng awards on the last day of the month."""
+    """Runs daily at 6:00 PM SGT; sends finalized monthly CSV & awards on the last day of the month."""
     now_sgt = datetime.now(SGT)
     tomorrow_sgt = now_sgt + timedelta(days=1)
     if tomorrow_sgt.day == 1:
@@ -1737,7 +1833,7 @@ def main():
         kwargs={'context': app}
     )
 
-    # 4. Daily check at 6:00 PM SGT to auto-post finalized CSV & Chao Keng awards on the last day of each month
+    # 4. Daily check at 6:00 PM SGT to auto-post finalized CSV & awards on the last day of each month
     scheduler.add_job(
         check_and_send_month_end_report,
         CronTrigger(hour=18, minute=0, timezone=SGT),
