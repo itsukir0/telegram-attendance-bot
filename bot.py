@@ -54,7 +54,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 TARGET_CHAT_ID = int(os.getenv("TARGET_CHAT_ID", "0"))
 BACKUP_ADMIN_ID = 6298329418  # Receives automatic Friday backup JSON in DM
 
-# Official 15-Pax Roster (Canonical display names)
+# Official 16-Pax Roster (Canonical display names)
 ROSTER = [
     "Kenneth",
     "Zane",
@@ -71,6 +71,7 @@ ROSTER = [
     "Weipeng",
     "Adriel",
     "Monnappa",
+    "Thalmus Puar",
 ]
 
 # Paste the output of /getids here so IDs survive fresh Render deploys
@@ -178,15 +179,27 @@ def save_user_info(roster_name: str, user_id: int, username: str | None):
     save_monthly_records()
 
 def match_roster_by_text(name_input: str) -> str | None:
-    """Finds canonical roster name from a typed string (case-insensitive)."""
+    """Finds canonical roster name from a typed string (case-insensitive, supports first name or full name)."""
     cleaned = name_input.strip().lower()
     for r_name in ROSTER:
-        if r_name.lower() == cleaned:
+        if r_name.lower() == cleaned or r_name.split()[0].lower() == cleaned:
             return r_name
     return None
 
+def parse_member_prefix(args: list[str]) -> tuple[str | None, list[str]]:
+    """Checks if args start with a multi-word (e.g. 'Thalmus Puar') or single-word roster name."""
+    if len(args) >= 2:
+        two_word = match_roster_by_text(f"{args[0]} {args[1]}")
+        if two_word:
+            return two_word, args[2:]
+    if len(args) >= 1:
+        one_word = match_roster_by_text(args[0])
+        if one_word:
+            return one_word, args[1:]
+    return None, args
+
 def resolve_roster_name(user) -> str | None:
-    """Matches a Telegram user to one of the 15 roster names. Also caches user IDs and usernames."""
+    """Matches a Telegram user to one of the 16 roster names. Also caches user IDs and usernames."""
     if user.id in USER_ID_MAP:
         roster_name = USER_ID_MAP[user.id]
         save_user_info(roster_name, user.id, user.username)
@@ -199,10 +212,13 @@ def resolve_roster_name(user) -> str | None:
 
     for roster_name in ROSTER:
         target = roster_name.lower()
+        first_token = roster_name.split()[0].lower()
+        compact_target = target.replace(" ", "")
         if (
             target in full_name
-            or target in compact_name
-            or (username and (target in username or target in compact_user))
+            or compact_target in compact_name
+            or first_token in full_name
+            or (username and (target in username or compact_target in compact_user or first_token in username))
         ):
             save_user_info(roster_name, user.id, user.username)
             return roster_name
@@ -341,7 +357,7 @@ def build_poll_text() -> str:
     if pending_names:
         lines.append(f"⏳ *Pending ({len(pending_names)}):* {', '.join(pending_names)}")
     else:
-        lines.append("✅ *All 15 personnel have responded!*")
+        lines.append(f"✅ *All {len(ROSTER)} personnel have responded!*")
 
     lines.append("───────────────────────────")
     lines.append("Tap an option below to declare or update your status:")
@@ -829,7 +845,7 @@ def build_month_end_awards_text(target_dt: datetime) -> str:
     return "\n".join(lines)
 
 async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime = None, is_auto_month_end: bool = False):
-    """Builds a clean CSV spreadsheet for the month's attendance across all 15 personnel."""
+    """Builds a clean CSV spreadsheet for the month's attendance across all 16 personnel."""
     now_sgt = target_dt or datetime.now(SGT)
     month_key = now_sgt.strftime("%Y-%m")
     month_label = now_sgt.strftime("%B %Y")
@@ -937,7 +953,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
     roster_name = resolve_roster_name(user)
     if not roster_name:
         await query.answer(
-            "⚠️ You are not in the 15-pax attendance roster.",
+            f"⚠️ You are not in the {len(ROSTER)}-pax attendance roster.",
             show_alert=True
         )
         return
@@ -1342,10 +1358,9 @@ async def set_med_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
 
-    maybe_member = match_roster_by_text(args[0])
+    maybe_member, rem_args = parse_member_prefix(args)
     if maybe_member:
         target_person = maybe_member
-        rem_args = args[1:]
     else:
         target_person = resolve_roster_name(user)
         rem_args = args
@@ -1371,7 +1386,7 @@ async def set_med_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def clear_med_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Clears active LD/medical status: /clearstatus or /clearstatus Zane"""
-    target_person = match_roster_by_text(context.args[0]) if context.args else resolve_roster_name(update.message.from_user)
+    target_person = match_roster_by_text(" ".join(context.args)) if context.args else resolve_roster_name(update.message.from_user)
     if not target_person:
         return
     if target_person in MEDICAL_STATUSES:
@@ -1393,10 +1408,10 @@ async def set_ord_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    maybe_member = match_roster_by_text(args[0])
-    if maybe_member and len(args) >= 2:
+    maybe_member, rem_args = parse_member_prefix(args)
+    if maybe_member and len(rem_args) >= 1:
         target_person = maybe_member
-        date_str = args[1]
+        date_str = rem_args[0]
     else:
         target_person = resolve_roster_name(update.message.from_user)
         date_str = args[0]
@@ -1440,10 +1455,9 @@ async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    maybe_member = match_roster_by_text(args[0])
+    maybe_member, date_args = parse_member_prefix(args)
     if maybe_member:
         target_person = maybe_member
-        date_args = args[1:]
     else:
         target_person = resolve_roster_name(user)
         date_args = args
@@ -1499,7 +1513,7 @@ async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Clears pre-booked leave: /cancelleave or /cancelleave Zane"""
-    target_person = match_roster_by_text(context.args[0]) if context.args else resolve_roster_name(update.message.from_user)
+    target_person = match_roster_by_text(" ".join(context.args)) if context.args else resolve_roster_name(update.message.from_user)
     if not target_person:
         return
     if target_person in PREBOOKED_LEAVES:
@@ -1510,7 +1524,7 @@ async def cancel_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"ℹ️ No pre-booked leave found for `{target_person}`.", parse_mode="Markdown")
 
 async def admin_mark_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usage: /mark Zane MC  or  /mark Aliff PRESENT"""
+    """Usage: /mark Zane MC  or  /mark Thalmus Puar PRESENT"""
     args = context.args or []
     if len(args) < 2:
         await update.message.reply_text(
@@ -1519,12 +1533,12 @@ async def admin_mark_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    target_person = match_roster_by_text(args[0])
-    if not target_person:
-        await update.message.reply_text(f"⚠️ `{args[0]}` is not in the 15-pax roster.", parse_mode="Markdown")
+    target_person, status_args = parse_member_prefix(args)
+    if not target_person or not status_args:
+        await update.message.reply_text(f"⚠️ `{args[0]}` is not in the {len(ROSTER)}-pax roster (or missing status).", parse_mode="Markdown")
         return
 
-    raw_status = escape_md(" ".join(args[1:]).strip())
+    raw_status = escape_md(" ".join(status_args).strip())
     matched_key = next((k for k in STATUS_CONFIG if k.lower() == raw_status.lower()), None)
     if matched_key:
         status_key = matched_key
