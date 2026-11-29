@@ -1,6 +1,7 @@
 import os
 import io
 import csv
+import html
 import json
 import logging
 import threading
@@ -60,13 +61,10 @@ ROSTER = [
     "Monnappa",
 ]
 
-# Optional exact Telegram User ID -> Roster Name overrides
+# Paste the output of /getids here so IDs survive fresh Render deploys
 USER_ID_MAP = {
     6298329418: "Kenneth",
 }
-
-# Map roster name to Telegram user info for mention purposes {roster_name: {"id": user_id, "username": username}}
-ROSTER_USER_INFO = {}
 
 # Attendance Status Options
 STATUS_CONFIG = {
@@ -121,12 +119,23 @@ def save_monthly_records():
 
 monthly_records = load_monthly_records()
 
+# Initialize ROSTER_USER_INFO from saved file + hardcoded USER_ID_MAP
+ROSTER_USER_INFO = monthly_records.get("_user_info", {})
+for uid, r_name in USER_ID_MAP.items():
+    ROSTER_USER_INFO.setdefault(r_name, {"id": uid, "username": None})
+
+def save_user_info(roster_name: str, user_id: int, username: str | None):
+    """Caches Telegram user ID and username both in memory and in monthly_attendance.json."""
+    USER_ID_MAP[user_id] = roster_name
+    ROSTER_USER_INFO[roster_name] = {"id": user_id, "username": username}
+    monthly_records["_user_info"] = ROSTER_USER_INFO
+    save_monthly_records()
+
 def resolve_roster_name(user) -> str | None:
     """Matches a Telegram user to one of the 15 roster names. Also caches user IDs and usernames."""
     if user.id in USER_ID_MAP:
         roster_name = USER_ID_MAP[user.id]
-        # Cache user info for mention
-        ROSTER_USER_INFO[roster_name] = {"id": user.id, "username": user.username}
+        save_user_info(roster_name, user.id, user.username)
         return roster_name
 
     full_name = f"{user.first_name or ''} {user.last_name or ''}".strip().lower()
@@ -141,8 +150,7 @@ def resolve_roster_name(user) -> str | None:
             or target in compact_name
             or (username and (target in username or target in compact_user))
         ):
-            USER_ID_MAP[user.id] = roster_name
-            ROSTER_USER_INFO[roster_name] = {"id": user.id, "username": user.username}
+            save_user_info(roster_name, user.id, user.username)
             return roster_name
 
     return None
@@ -638,46 +646,37 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# New function: Voting Reminder 15 mins before summary
+# Voting Reminder 15 mins before summary (Fixed with HTML parse_mode)
 async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE):
     """Sends a ping reminder to those who have not voted 15 minutes before the summary."""
-    now_sgt = datetime.now(SGT)
-    chat_id = TARGET_CHAT_ID
-
-    # Determine the date of poll we are reminding for
-    poll_dt = current_poll_date or now_sgt.date()
-    # Identify non-responders
     responded_names = set(attendance_records.keys())
     non_responders = [name for name in ROSTER if name not in responded_names]
 
     if not non_responders:
         return  # No reminder needed if everyone voted
 
-    # Build mention strings
     mentions = []
     for name in non_responders:
+        safe_name = html.escape(name)
         user_info = ROSTER_USER_INFO.get(name)
-        if user_info:
-            if user_info["username"]:
-                # Escape underscore in username for MarkdownV2
-                username = user_info["username"].replace("_", "\\_")
-                mentions.append(f"@{username}")
-            else:
-                mentions.append(f"[{name}](tg://user?id={user_info['id']})")
+        if user_info and user_info.get("id"):
+            mentions.append(f'<a href="tg://user?id={user_info["id"]}">{safe_name}</a>')
+        elif user_info and user_info.get("username"):
+            mentions.append(f"@{html.escape(user_info['username'])}")
         else:
-            mentions.append(f"`{name}`")
+            mentions.append(f"<code>{safe_name}</code>")
 
     reminder_text = (
-        f"⚠️ **Reminder:** Attendance poll will close in 15 minutes!\n"
+        f"⚠️ <b>Reminder:</b> Attendance poll will close in 15 minutes!\n"
         f"Please submit your attendance status if you haven't yet:\n"
         + ", ".join(mentions)
     )
 
     try:
         await context.bot.send_message(
-            chat_id=chat_id,
+            chat_id=TARGET_CHAT_ID,
             text=reminder_text,
-            parse_mode="MarkdownV2"
+            parse_mode="HTML"
         )
     except Exception as e:
         print(f"Failed to send reminder: {e}")
@@ -691,6 +690,23 @@ async def trigger_summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     """Manual trigger for summary report: /summary or /testsummary"""
     await send_consolidated_summary(context)
 
+async def test_reminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manual trigger to test the ping reminder: /testreminder"""
+    await send_voting_reminder(context)
+
+async def get_ids_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Prints captured Telegram IDs formatted for USER_ID_MAP: /getids"""
+    lines = []
+    for name in ROSTER:
+        info = ROSTER_USER_INFO.get(name)
+        if info and info.get("id"):
+            lines.append(f'{info["id"]}: "{name}",')
+    if lines:
+        text = "Copy this into USER_ID_MAP:\n\nUSER_ID_MAP = {\n    " + "\n    ".join(lines) + "\n}"
+    else:
+        text = "No user IDs captured yet."
+    await update.message.reply_text(text)
+
 async def monthly_sheet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Manual trigger for monthly sheet: /monthsheet"""
     await generate_and_send_monthly_sheet(context.bot, update.effective_chat.id)
@@ -703,9 +719,11 @@ def main():
     app.add_handler(CommandHandler("time", handle_custom_time_cmd))
     app.add_handler(CommandHandler("other", handle_custom_other_cmd))
 
-    # Manual triggers
+    # Manual triggers & utilities
     app.add_handler(CommandHandler(["poll", "testpoll"], test_poll_cmd))
     app.add_handler(CommandHandler(["summary", "testsummary"], trigger_summary_cmd))
+    app.add_handler(CommandHandler("testreminder", test_reminder_cmd))
+    app.add_handler(CommandHandler("getids", get_ids_cmd))
     app.add_handler(CommandHandler("monthsheet", monthly_sheet_cmd))
 
     # Catch direct text messages in PM for "Others" or "Time Off"
