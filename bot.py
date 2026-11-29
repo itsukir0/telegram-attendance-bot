@@ -110,6 +110,7 @@ awaiting_custom_others = set()
 current_poll_message_id = None
 current_poll_date = None  # datetime.date object for the active poll
 summary_sent_for_current_poll = False
+announcement_sent = False  # Ensures the one-time update notice is only sent once
 
 MONTHLY_DB_FILE = "monthly_attendance.json"
 
@@ -134,7 +135,6 @@ monthly_records = load_monthly_records()
 # Persistent sub-stores inside monthly_attendance.json
 ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
 PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
-# Structure of PREBOOKED_LEAVES: { "Zane": [ {"start": "2026-12-01", "end": "2026-12-05", "status_key": "OS", "status_display": "OS"} ] }
 
 for uid, r_name in USER_ID_MAP.items():
     ROSTER_USER_INFO.setdefault(r_name, {"id": uid, "username": None})
@@ -219,7 +219,7 @@ async def record_vote(roster_name: str, status_key: str, status_display: str, bo
     monthly_records.setdefault(month_key, {}).setdefault(day_key, {})[roster_name] = status_display
     save_monthly_records()
 
-    # Feature 5: Alert group if someone changes/submits status AFTER the 7:30 AM summary was sent
+    # Alert group if someone changes/submits status AFTER the 7:30 AM summary was sent
     if bot and summary_sent_for_current_poll and not is_admin_override and prev_status != status_display:
         try:
             await bot.send_message(
@@ -231,7 +231,7 @@ async def record_vote(roster_name: str, status_key: str, status_display: str, bo
             pass
 
 def build_poll_text() -> str:
-    """Feature 2: Builds the poll message text including the live real-time status board."""
+    """Builds the poll message text including the live real-time status board."""
     poll_dt = current_poll_date or (datetime.now(SGT) + timedelta(days=1)).date()
     target_date_str = poll_dt.strftime("%A, %d %b %Y").upper()
 
@@ -312,7 +312,7 @@ def build_time_off_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 def build_report_keyboard():
-    """Feature 6: Adds Monthly Sheet + Personal Stats buttons below the daily report."""
+    """Adds Monthly Sheet + Personal Stats buttons below the daily report."""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Generate Monthly Attendance Sheet", callback_data="gen_monthly_sheet")],
         [InlineKeyboardButton("👤 My Stats (This Month)", callback_data="my_personal_stats")],
@@ -335,13 +335,45 @@ async def refresh_group_poll_message(bot):
 
 async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool = False):
     """Sends the daily attendance poll targeting the NEXT day's attendance (skips SG Public Holidays)."""
-    global current_poll_message_id, current_poll_date, summary_sent_for_current_poll
+    global current_poll_message_id, current_poll_date, summary_sent_for_current_poll, announcement_sent
 
-    target_dt = datetime.now(SGT) + timedelta(days=1)
+    now_sgt = datetime.now(SGT)
+    target_dt = now_sgt + timedelta(days=1)
     target_date = target_dt.date()
     target_iso = target_date.strftime("%Y-%m-%d")
 
-    # Feature 4: Skip Singapore Public Holidays unless manually forced via /poll
+    # One-time "What's New" announcement ONLY for tonight (2026-11-29)
+    if now_sgt.strftime("%Y-%m-%d") == "2026-11-29" and not announcement_sent:
+        announcement_sent = True
+        update_notice = (
+            "📢 **ATTENDANCE BOT UPDATES — WHAT'S NEW**\n\n"
+            "We’ve upgraded the attendance bot to make daily declarations faster and easier for everyone:\n\n"
+            "1. **Real-Time Live Board in the Poll**\n"
+            "   • You can now see **who has voted for what** and **who is still pending** directly inside the daily poll message as people click—no need to wait until the 7:30 AM summary.\n\n"
+            "2. **Working 7:15 AM Ping Reminders**\n"
+            "   • Anyone who hasn't voted by **7:15 AM** will now get properly tagged/notified in the group 15 minutes before the poll closes.\n\n"
+            "3. **Pre-Book Multi-Day Leave / Courses (`/leave`)**\n"
+            "   • Going on overseas leave, courses, or block leave? Book it once and the bot will auto-fill your attendance every day and skip morning reminders for you:\n"
+            "   • **To book:** `/leave 2026-12-01 to 2026-12-05 OS`\n"
+            "   • **To cancel:** `/cancelleave`\n\n"
+            "4. **Check Your Monthly Stats in One Tap (`👤 My Stats`)**\n"
+            "   • Tap the new **👤 My Stats** button below the daily morning report (or type `/mystats`) to get a private pop-up showing your total Present, Off/Leave, Medical, and Late days for the month.\n\n"
+            "5. **Late Update Alerts & Admin Corrections (`/mark`)**\n"
+            "   • If you update your status *after* the 7:30 AM summary (e.g., waking up sick or running late), the bot will automatically post a quick update in the chat.\n"
+            "   • Admins can also update someone's status on their behalf using `/mark Name Status` (e.g., `/mark Zane MC`).\n\n"
+            "6. **Singapore Public Holiday Auto-Skip**\n"
+            "   • The bot now automatically skips polls, morning pings, and reports on Singapore Public Holidays."
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=TARGET_CHAT_ID,
+                text=update_notice,
+                parse_mode="Markdown"
+            )
+        except TelegramError:
+            pass
+
+    # Skip Singapore Public Holidays unless manually forced via /poll
     if not force and target_iso in SG_PUBLIC_HOLIDAYS:
         month_key = target_date.strftime("%Y-%m")
         for person in ROSTER:
@@ -360,9 +392,9 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
     current_poll_date = target_date
     summary_sent_for_current_poll = False
 
-    cleanup_expired_leaves(datetime.now(SGT).date())
+    cleanup_expired_leaves(now_sgt.date())
 
-    # Feature 1: Auto-fill anyone who has pre-booked leave for tomorrow
+    # Auto-fill anyone who has pre-booked leave for tomorrow
     for person in ROSTER:
         prebooked = get_prebooked_status_for_date(person, target_date)
         if prebooked:
@@ -512,7 +544,6 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    # Feature 6: Personal Stats Pop-Up Button
     if data == "my_personal_stats":
         stats_text = get_personal_monthly_stats(roster_name)
         await query.answer(stats_text, show_alert=True)
@@ -620,7 +651,7 @@ async def handle_private_text_reply(update: Update, context: ContextTypes.DEFAUL
         await refresh_group_poll_message(context.bot)
 
 async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Feature 7: Restores monthly_attendance.json when a backup JSON file is uploaded in DM."""
+    """Restores monthly_attendance.json when a backup JSON file is uploaded in DM."""
     if update.message.chat.type != "private":
         return
     doc = update.message.document
@@ -639,7 +670,6 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
         monthly_records.update(restored)
         save_monthly_records()
 
-        # Re-link in-memory references
         global ROSTER_USER_INFO, PREBOOKED_LEAVES
         ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
         PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
@@ -702,7 +732,6 @@ async def handle_custom_other_cmd(update: Update, context: ContextTypes.DEFAULT_
     )
     await refresh_group_poll_message(context.bot)
 
-# Feature 1: Multi-Day Leave Pre-Booking
 async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Usage:
@@ -722,7 +751,6 @@ async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Determine if first argument is a roster name or start date
     maybe_member = match_roster_by_text(args[0])
     if maybe_member:
         target_person = maybe_member
@@ -751,7 +779,6 @@ async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Invalid dates. Use `YYYY-MM-DD` (e.g. `2026-12-01`).", parse_mode="Markdown")
         return
 
-    # Match against STATUS_CONFIG (case-insensitive), or store as Others(...)
     matched_key = next((k for k in STATUS_CONFIG if k.lower() == raw_status.lower()), None)
     if matched_key:
         status_key = matched_key
@@ -768,7 +795,6 @@ async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     })
     save_monthly_records()
 
-    # If active poll date falls inside this range, update today's poll immediately too
     if current_poll_date and start_dt <= current_poll_date <= end_dt:
         await record_vote(target_person, status_key, status_display, is_admin_override=True)
         await refresh_group_poll_message(context.bot)
@@ -794,7 +820,6 @@ async def cancel_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(f"ℹ️ No pre-booked leave found for `{target_person}`.", parse_mode="Markdown")
 
-# Feature 3: Admin Override / Proxy Marking (/mark)
 async def admin_mark_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Usage: /mark Zane MC  or  /mark Aliff TIME OFF Until 11 AM"""
     args = context.args or []
@@ -838,7 +863,6 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: b
     now_sgt = datetime.now(SGT)
     today_iso = now_sgt.strftime("%Y-%m-%d")
 
-    # Feature 4: Skip SG Public Holidays automatically
     if not force and today_iso in SG_PUBLIC_HOLIDAYS:
         return
 
@@ -1005,7 +1029,7 @@ async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE, force: bool =
         print(f"Failed to send reminder: {e}")
 
 async def send_backup_to_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int = BACKUP_ADMIN_ID):
-    """Feature 7: Sends monthly_attendance.json to admin DM so Render redeploys never lose data."""
+    """Sends monthly_attendance.json to admin DM so Render redeploys never lose data."""
     if not os.path.exists(MONTHLY_DB_FILE):
         save_monthly_records()
     try:
