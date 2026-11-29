@@ -66,6 +66,11 @@ USER_ID_MAP = {
     6298329418: "Kenneth",
 }
 
+# Optional hardcoded ORD dates ("YYYY-MM-DD") - also saved dynamically via /setord
+DEFAULT_ORD_DATES = {
+    # Example: "Kenneth": "2027-06-19",
+}
+
 # Singapore Public Holidays (YYYY-MM-DD) - Skips poll, reminder & summary automatically
 SG_PUBLIC_HOLIDAYS = {
     # 2026
@@ -102,11 +107,16 @@ STATUS_CONFIG = {
 }
 
 TIME_OFF_PRESETS = ["Until 10 AM", "Until 11 AM", "Until 12 PM", "Until 2 PM", "Until 4 PM", "Until 5 PM"]
+MEDICAL_STATUS_PRESETS = ["LD", "Excused RMJ", "Excused Stay-In", "Excused Upper Limb"]
 
 # Active daily poll state (keyed by canonical roster name)
 attendance_records = {}
 awaiting_custom_time = set()
 awaiting_custom_others = set()
+awaiting_ma_details = set()
+awaiting_custom_med_status = set()
+pending_med_status_label = {}  # { user_id: "LD" } when picking number of days
+
 current_poll_message_id = None
 current_poll_date = None  # datetime.date object for the active poll
 summary_sent_for_current_poll = False
@@ -135,9 +145,13 @@ monthly_records = load_monthly_records()
 # Persistent sub-stores inside monthly_attendance.json
 ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
 PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
+MEDICAL_STATUSES = monthly_records.setdefault("_medical_statuses", {})  # { "Zane": {"label": "LD", "until": "2026-12-06"} }
+ORD_DATES = monthly_records.setdefault("_ord_dates", {})                # { "Kenneth": "2027-06-19" }
 
 for uid, r_name in USER_ID_MAP.items():
     ROSTER_USER_INFO.setdefault(r_name, {"id": uid, "username": None})
+for r_name, ord_str in DEFAULT_ORD_DATES.items():
+    ORD_DATES.setdefault(r_name, ord_str)
 
 def escape_md(text: str) -> str:
     """Strips Markdown control characters from user-entered strings so Telegram never rejects messages."""
@@ -181,6 +195,16 @@ def resolve_roster_name(user) -> str | None:
 
     return None
 
+def get_active_med_badge(roster_name: str, ref_date: date = None) -> str:
+    """Returns ' [LD]' if member has an active medical status on ref_date, else ''."""
+    check_dt = ref_date or current_poll_date or datetime.now(SGT).date()
+    info = MEDICAL_STATUSES.get(roster_name)
+    if not info:
+        return ""
+    if check_dt.strftime("%Y-%m-%d") <= info["until"]:
+        return f" [{escape_md(info['label'])}]"
+    return ""
+
 def get_prebooked_status_for_date(roster_name: str, target_date: date):
     """Returns (status_key, status_display) if the member has pre-booked leave covering target_date."""
     target_str = target_date.strftime("%Y-%m-%d")
@@ -190,8 +214,8 @@ def get_prebooked_status_for_date(roster_name: str, target_date: date):
             return entry["status_key"], entry["status_display"]
     return None
 
-def cleanup_expired_leaves(today_date: date):
-    """Removes pre-booked leave entries whose end date has passed."""
+def cleanup_expired_records(today_date: date):
+    """Removes expired pre-booked leave entries and expired medical statuses."""
     today_str = today_date.strftime("%Y-%m-%d")
     changed = False
     for name in list(PREBOOKED_LEAVES.keys()):
@@ -202,6 +226,12 @@ def cleanup_expired_leaves(today_date: date):
                 PREBOOKED_LEAVES[name] = active
             else:
                 del PREBOOKED_LEAVES[name]
+
+    for name in list(MEDICAL_STATUSES.keys()):
+        if MEDICAL_STATUSES[name]["until"] < today_str:
+            del MEDICAL_STATUSES[name]
+            changed = True
+
     if changed:
         save_monthly_records()
 
@@ -215,13 +245,25 @@ def add_working_days(start_dt: date, extra_days: int) -> date:
             added += 1
     return curr
 
+def count_working_days_between(start_dt: date, end_dt: date) -> int:
+    """Counts working days strictly after start_dt up to end_dt."""
+    if end_dt <= start_dt:
+        return 0
+    curr = start_dt
+    count = 0
+    while curr < end_dt:
+        curr += timedelta(days=1)
+        if curr.weekday() < 5 and curr.strftime("%Y-%m-%d") not in SG_PUBLIC_HOLIDAYS:
+            count += 1
+    return count
+
 async def record_vote(roster_name: str, status_key: str, status_display: str, bot=None, is_admin_override: bool = False):
     """Saves a roster member's vote, handles post-7:30 AM late lock, and sends late-update alerts."""
     now_sgt = datetime.now(SGT)
     prev_entry = attendance_records.get(roster_name)
     prev_status = prev_entry["status_display"] if prev_entry else "NO RESPONSE"
 
-    # Feature 4: If summary was already sent (past 7:30 AM) and user taps PRESENT, auto-log as Late with timestamp
+    # If summary was already sent (past 7:30 AM) and user taps PRESENT, auto-log as Late with timestamp
     if summary_sent_for_current_poll and not is_admin_override and status_key == "PRESENT":
         time_voted = now_sgt.strftime("%I:%M %p").lstrip("0")
         status_key = "Late"
@@ -254,7 +296,7 @@ async def record_vote(roster_name: str, status_key: str, status_display: str, bo
     return status_key, status_display
 
 def build_poll_text() -> str:
-    """Builds the poll message text including the live real-time status board."""
+    """Builds the poll message text including the live real-time status board and [LD] badges."""
     poll_dt = current_poll_date or (datetime.now(SGT) + timedelta(days=1)).date()
     target_date_str = poll_dt.strftime("%A, %d %b %Y").upper()
 
@@ -263,9 +305,10 @@ def build_poll_text() -> str:
         if name in attendance_records:
             disp = attendance_records[name]["status_display"]
             base_key = attendance_records[name]["status_key"]
-            grouped.setdefault((base_key, disp), []).append(name)
+            badge = get_active_med_badge(name, poll_dt)
+            grouped.setdefault((base_key, disp), []).append(f"{name}{badge}")
 
-    pending_names = [name for name in ROSTER if name not in attendance_records]
+    pending_names = [f"{name}{get_active_med_badge(name, poll_dt)}" for name in ROSTER if name not in attendance_records]
 
     lines = [
         f"📌 *DAILY ATTENDANCE DECLARATION*",
@@ -336,7 +379,7 @@ def build_time_off_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 def build_mc_duration_keyboard(med_type: str):
-    """Feature 2: Quick buttons to pre-book multi-day MC / RSO via DM."""
+    """Quick buttons to pre-book multi-day MC / RSO via DM."""
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("1 Day (Today Only)", callback_data=f"mcdays_{med_type}_1"),
@@ -349,11 +392,42 @@ def build_mc_duration_keyboard(med_type: str):
         ],
     ])
 
+def build_med_status_keyboard():
+    """Feature 4: Prompts RSI/RSO users in DM if they were given LD or an excuse."""
+    keyboard = [
+        [InlineKeyboardButton("✅ None (No Status)", callback_data="medstat_NONE")],
+    ]
+    for i in range(0, len(MEDICAL_STATUS_PRESETS), 2):
+        row = [InlineKeyboardButton(f"🩺 {MEDICAL_STATUS_PRESETS[i]}", callback_data=f"medstat_{MEDICAL_STATUS_PRESETS[i]}")]
+        if i + 1 < len(MEDICAL_STATUS_PRESETS):
+            row.append(InlineKeyboardButton(f"🩺 {MEDICAL_STATUS_PRESETS[i+1]}", callback_data=f"medstat_{MEDICAL_STATUS_PRESETS[i+1]}"))
+        keyboard.append(row)
+    keyboard.append([InlineKeyboardButton("✍️ Other Status", callback_data="medstat_CUSTOM")])
+    return InlineKeyboardMarkup(keyboard)
+
+def build_med_status_days_keyboard():
+    """Duration picker for LD / Excused status."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("3 Days", callback_data="meddays_3"),
+            InlineKeyboardButton("5 Days", callback_data="meddays_5"),
+            InlineKeyboardButton("7 Days", callback_data="meddays_7"),
+        ],
+        [
+            InlineKeyboardButton("14 Days", callback_data="meddays_14"),
+            InlineKeyboardButton("30 Days", callback_data="meddays_30"),
+            InlineKeyboardButton("84 Days", callback_data="meddays_84"),
+        ],
+    ])
+
 def build_report_keyboard():
-    """Adds Monthly Sheet + Personal Stats buttons below the daily report."""
+    """Adds Monthly Sheet, Personal Stats, and ORD Countdown buttons below the daily report."""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Generate Monthly Attendance Sheet", callback_data="gen_monthly_sheet")],
-        [InlineKeyboardButton("👤 My Stats (This Month)", callback_data="my_personal_stats")],
+        [
+            InlineKeyboardButton("👤 My Stats", callback_data="my_personal_stats"),
+            InlineKeyboardButton("🎖️ ORD Countdown", callback_data="view_ord_board"),
+        ],
     ])
 
 async def refresh_group_poll_message(bot):
@@ -385,23 +459,22 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
         announcement_sent = True
         update_notice = (
             "📢 <b>ATTENDANCE BOT UPDATES — WHAT'S NEW</b>\n\n"
-            "We’ve upgraded the attendance bot to make daily declarations faster and more accurate for everyone:\n\n"
+            "We’ve upgraded the attendance bot with new tools for daily reporting, medical statuses, and ORD tracking:\n\n"
             "1. <b>Real-Time Live Board in the Poll</b>\n"
-            "   • See <b>who has voted for what</b> and <b>who is still pending</b> directly inside the poll message as people click—no need to wait for the 7:30 AM report.\n\n"
+            "   • See <b>who has voted for what</b> and <b>who is still pending</b> directly inside the poll message as people click.\n\n"
             "2. <b>Working 7:15 AM Ping Reminders</b>\n"
             "   • Anyone who hasn't voted by <b>7:15 AM</b> will get properly tagged/notified 15 minutes before the poll closes.\n\n"
-            "3. <b>Multi-Day MC / RSO Auto-Booking</b>\n"
-            "   • When you tap <b>MC</b> or <b>RSO</b>, the bot will DM you to select <b>1–5 days</b>—automatically pre-booking your remaining MC days so you don't get pinged while resting.\n\n"
+            "3. <b>Smarter Medical Tracking (MC, RSO, RSI &amp; MA)</b>\n"
+            "   • <b>MC / RSO:</b> Prompts you in DM for <b>1–5 days</b> and auto-fills upcoming polls.\n"
+            "   • <b>RSI / RSO:</b> Asks if you got <b>LD / Excused RMJ</b> and displays an <code>[LD]</code> badge next to your name until it expires (or set manually via <code>/status LD 7</code>).\n"
+            "   • <b>MA:</b> Prompts you in DM for your appointment time &amp; clinic (e.g., <code>10:30 AM @ CGH</code>).\n\n"
             "4. <b>Pre-Book Multi-Day Leave / Courses (<code>/leave</code>)</b>\n"
-            "   • Going on overseas leave, courses, or block leave? Book it once and the bot auto-fills your attendance daily:\n"
-            "   • <b>To book:</b> <code>/leave 2026-12-01 to 2026-12-05 OS</code>\n"
-            "   • <b>To cancel:</b> <code>/cancelleave</code>\n\n"
-            "5. <b>Post-7:30 AM Cutoff &amp; Late Update Alerts</b>\n"
-            "   • Tapping <b>PRESENT</b> after the 7:30 AM report automatically logs you as <b>Late (with timestamp)</b> and notifies the group.\n"
-            "   • Admins can override statuses anytime via <code>/mark Name Status</code> (e.g., <code>/mark Zane MC</code>).\n\n"
-            "6. <b>One-Tap Personal Stats &amp; Auto Month-End Sheet</b>\n"
-            "   • Tap <b>👤 My Stats</b> below the daily report (or type <code>/mystats</code>) to check your monthly breakdown privately.\n"
-            "   • Full monthly CSV sheets now auto-generate at the end of every month, and SG Public Holidays are skipped automatically."
+            "   • Book block leave/courses once: <code>/leave 2026-12-01 to 2026-12-05 OS</code> (cancel via <code>/cancelleave</code>).\n\n"
+            "5. <b>Post-7:30 AM Late Cutoff &amp; Admin Override (<code>/mark</code>)</b>\n"
+            "   • Tapping <b>PRESENT</b> after 7:30 AM auto-logs as <b>Late (with timestamp)</b> and notifies the group.\n\n"
+            "6. <b>ORD Countdown &amp; Month-End \"Chao Keng\" Awards</b>\n"
+            "   • Set your ORD date with <code>/setord YYYY-MM-DD</code> and view the leaderboard anytime via <code>/ord</code> or the <b>🎖️ ORD Countdown</b> button.\n"
+            "   • At the end of every month, the bot auto-generates the CSV sheet and crowns both the <b>100% On-Time Legends</b> and the <b>Chao Keng King</b>!"
         )
         try:
             await context.bot.send_message(
@@ -428,10 +501,12 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
     attendance_records.clear()
     awaiting_custom_time.clear()
     awaiting_custom_others.clear()
+    awaiting_ma_details.clear()
+    awaiting_custom_med_status.clear()
     current_poll_date = target_date
     summary_sent_for_current_poll = False
 
-    cleanup_expired_leaves(now_sgt.date())
+    cleanup_expired_records(now_sgt.date())
 
     # Auto-fill anyone who has pre-booked leave/MC for tomorrow
     for person in ROSTER:
@@ -483,7 +558,10 @@ def get_personal_monthly_stats(roster_name: str, target_dt: datetime = None) -> 
         else:
             l_count += 1
 
+    active_med = MEDICAL_STATUSES.get(roster_name)
+    med_line = f"\n🩺 Active Status: {active_med['label']} (until {active_med['until']})" if active_med else ""
     details = ", ".join(f"{k}: {v}" for k, v in status_breakdown.items()) or "None yet"
+
     return (
         f"👤 {roster_name} — {month_label}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -491,10 +569,150 @@ def get_personal_monthly_stats(roster_name: str, target_dt: datetime = None) -> 
         f"🌴 Leave / Off: {l_count} day(s)\n"
         f"🏥 Medical: {m_count} day(s)\n"
         f"⏰ Late: {late_count} day(s)\n"
-        f"⚠️ No Response: {nr_count} day(s)\n"
+        f"⚠️ No Response: {nr_count} day(s){med_line}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"Breakdown: {details}"
     )
+
+def build_ord_leaderboard_text() -> str:
+    """Builds the ranked ORD countdown message with milestone celebrations."""
+    today_dt = datetime.now(SGT).date()
+    entries = []
+    missing = []
+
+    for name in ROSTER:
+        ord_str = ORD_DATES.get(name)
+        if not ord_str:
+            missing.append(name)
+            continue
+        try:
+            ord_dt = datetime.strptime(ord_str, "%Y-%m-%d").date()
+            cal_days = (ord_dt - today_dt).days
+            work_days = count_working_days_between(today_dt, ord_dt)
+            entries.append((cal_days, work_days, name, ord_dt))
+        except ValueError:
+            missing.append(name)
+
+    if not entries:
+        return (
+            "🎖️ *ORD COUNTDOWN LEADERBOARD*\n"
+            "═══════════════════════════\n"
+            "No ORD dates set yet!\n"
+            "Set yours with: `/setord YYYY-MM-DD`\n"
+            "Example: `/setord 2027-06-19`"
+        )
+
+    entries.sort(key=lambda x: x[0])
+    lines = [
+        f"🎖️ *ORD COUNTDOWN LEADERBOARD*",
+        f"📅 *As of {today_dt.strftime('%d %b %Y')}*",
+        f"═══════════════════════════\n",
+    ]
+
+    for idx, (cal_days, work_days, name, ord_dt) in enumerate(entries, start=1):
+        date_lbl = ord_dt.strftime("%d %b %Y")
+        if cal_days < 0:
+            lines.append(f"🎉 *{name}* — *ALREADY ORD'D!* (`{date_lbl}`)")
+        elif cal_days == 0:
+            lines.append(f"🥳🔥 *{name}* — *HAPPY ORD TODAY!!* (`{date_lbl}`)")
+        else:
+            milestone = ""
+            if cal_days == 100:
+                milestone = " 💯 *100 DAYS TO ORD!*"
+            elif cal_days == 50:
+                milestone = " 🔥 *50 DAYS LEFT!*"
+            elif cal_days == 30:
+                milestone = " ⚡ *1 MONTH LEFT!*"
+            elif cal_days <= 7:
+                milestone = " 🚀 *FINAL WEEK!*"
+            lines.append(
+                f"{idx}. *{name}* (`{date_lbl}`)\n"
+                f"    └ `{cal_days}` days (`{work_days}` working days){milestone}"
+            )
+
+    if missing:
+        lines.append(f"\n❓ *Not Set:* {', '.join(missing)}")
+        lines.append("_(Use `/setord YYYY-MM-DD` to add yours)_")
+
+    return "\n".join(lines)
+
+def build_month_end_awards_text(target_dt: datetime) -> str:
+    """Builds the playful month-end Top Attendance vs. Chao Keng King awards summary."""
+    month_key = target_dt.strftime("%Y-%m")
+    month_label = target_dt.strftime("%B %Y")
+    month_data = monthly_records.get(month_key, {})
+
+    if not month_data:
+        return ""
+
+    perfect_legends = []
+    chao_keng_scores = []  # (total_skive_score, mc_rso_rsi_days, late_days, nr_days, name)
+
+    for person in ROSTER:
+        present_days = 0
+        med_days = 0
+        late_days = 0
+        nr_days = 0
+        active_days = 0
+
+        for d_str, day_map in month_data.items():
+            disp = day_map.get(person)
+            if not disp or disp in ("-", "PH"):
+                continue
+            active_days += 1
+            if disp == "NO RESPONSE":
+                nr_days += 1
+                continue
+
+            base_key = disp.split(" (")[0]
+            if base_key == "Late":
+                late_days += 1
+            elif base_key in ("MC", "RSO", "RSI"):
+                med_days += 1
+            elif STATUS_CONFIG.get(base_key, {}).get("category") == "present":
+                present_days += 1
+
+        if active_days == 0:
+            continue
+
+        if late_days == 0 and nr_days == 0 and med_days == 0:
+            perfect_legends.append(f"`{person}` ({present_days}d present)")
+
+        # Chao Keng score: MC/RSO/RSI = 2 pts, Late = 1 pt, No Response = 1 pt
+        skive_pts = (med_days * 2) + late_days + nr_days
+        if skive_pts > 0:
+            chao_keng_scores.append((skive_pts, med_days, late_days, nr_days, person))
+
+    chao_keng_scores.sort(key=lambda x: (-x[0], -x[1], -x[2]))
+
+    lines = [
+        f"🏅 *MONTHLY ATTENDANCE AWARDS — {month_label.upper()}*",
+        f"═══════════════════════════\n",
+        f"🏆 *100% IRONMAN / ZERO-CHAO-KENG LEGENDS:*",
+    ]
+
+    if perfect_legends:
+        lines.append("    └ " + ", ".join(perfect_legends))
+    else:
+        lines.append("    └ _Nobody survived the month unscathed_ 💀")
+
+    lines.append("\n👑 *CHAO KENG HALL OF FAME (TOP SKIVERS):*")
+    if chao_keng_scores:
+        medals = ["🥇", "🥈", "🥉"]
+        for i, (pts, med_d, late_d, nr_d, name) in enumerate(chao_keng_scores[:3]):
+            tag = " *(CHAO KENG KING)*" if i == 0 else ""
+            breakdown_parts = []
+            if med_d:
+                breakdown_parts.append(f"{med_d} MC/RSO/RSI")
+            if late_d:
+                breakdown_parts.append(f"{late_d} Late")
+            if nr_d:
+                breakdown_parts.append(f"{nr_d} No Response")
+            lines.append(f"  {medals[i]} *{name}*{tag} — {', '.join(breakdown_parts)}")
+    else:
+        lines.append("    └ _Zero MCs, zero lates — miracle month!_ 🙌")
+
+    return "\n".join(lines)
 
 async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime = None, is_auto_month_end: bool = False):
     """Builds a clean CSV spreadsheet for the month's attendance across all 15 personnel."""
@@ -564,8 +782,17 @@ async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime
         parse_mode="Markdown"
     )
 
+    # Also post the Top Attendance & Chao Keng Awards summary!
+    awards_text = build_month_end_awards_text(now_sgt)
+    if awards_text:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=awards_text,
+            parse_mode="Markdown"
+        )
+
 async def check_and_send_month_end_report(context: ContextTypes.DEFAULT_TYPE):
-    """Feature 5: Runs daily at 6:00 PM SGT; sends finalized monthly CSV on the last day of the month."""
+    """Runs daily at 6:00 PM SGT; sends finalized monthly CSV & Chao Keng awards on the last day of the month."""
     now_sgt = datetime.now(SGT)
     tomorrow_sgt = now_sgt + timedelta(days=1)
     if tomorrow_sgt.day == 1:
@@ -583,6 +810,16 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
         await generate_and_send_monthly_sheet(context.bot, target_chat)
         return
 
+    if data == "view_ord_board":
+        await query.answer()
+        target_chat = query.message.chat_id if query.message else TARGET_CHAT_ID
+        await context.bot.send_message(
+            chat_id=target_chat,
+            text=build_ord_leaderboard_text(),
+            parse_mode="Markdown"
+        )
+        return
+
     roster_name = resolve_roster_name(user)
     if not roster_name:
         await query.answer(
@@ -596,7 +833,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.answer(stats_text, show_alert=True)
         return
 
-    # Feature 2: Handle MC / RSO multi-day selection from DM
+    # Handle MC / RSO multi-day selection from DM
     if data.startswith("mcdays_"):
         parts = data.split("_")
         if len(parts) == 3:
@@ -627,6 +864,60 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
                     f"_(Future polls will auto-fill {med_type} and skip morning reminders)_",
                     parse_mode="Markdown"
                 )
+
+            # If RSO, also ask if they were given LD / Excuse status
+            if med_type == "RSO":
+                await context.bot.send_message(
+                    chat_id=user.id,
+                    text="🩺 *Did the doctor give you any Medical Status (e.g. LD / Excused RMJ)?*",
+                    reply_markup=build_med_status_keyboard(),
+                    parse_mode="Markdown"
+                )
+        return
+
+    # Feature 4: Handle Medical Status selection (LD / Excused RMJ / etc.)
+    if data.startswith("medstat_"):
+        chosen = data.replace("medstat_", "")
+        if chosen == "NONE":
+            await query.answer("No medical status logged.")
+            await query.edit_message_text("👍 Got it — no LD/excuse status logged.")
+            return
+        if chosen == "CUSTOM":
+            awaiting_custom_med_status.add(user.id)
+            await query.answer()
+            await query.edit_message_text(
+                "✍️ Please type your medical status (e.g., `Excused Boots` or `Light Duty`):",
+                parse_mode="Markdown"
+            )
+            return
+
+        pending_med_status_label[user.id] = chosen
+        await query.answer()
+        await query.edit_message_text(
+            f"📅 How many days is your *{chosen}* valid for?",
+            reply_markup=build_med_status_days_keyboard(),
+            parse_mode="Markdown"
+        )
+        return
+
+    if data.startswith("meddays_"):
+        days_valid = int(data.replace("meddays_", ""))
+        label = pending_med_status_label.pop(user.id, "LD")
+        start_dt = current_poll_date or datetime.now(SGT).date()
+        until_dt = start_dt + timedelta(days=days_valid - 1)
+        until_str = until_dt.strftime("%Y-%m-%d")
+
+        MEDICAL_STATUSES[roster_name] = {"label": label, "until": until_str}
+        save_monthly_records()
+
+        await query.answer(f"Logged {label} until {until_str}")
+        await query.edit_message_text(
+            f"✅ *Medical Status Recorded:* `{label}`\n"
+            f"• *Valid Until:* `{until_str}` ({days_valid} days)\n"
+            f"_(A `[{label}]` badge will show next to your name until expiry)_",
+            parse_mode="Markdown"
+        )
+        await refresh_group_poll_message(context.bot)
         return
 
     # User clicked "TIME OFF" -> Send DM
@@ -642,6 +933,26 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception:
             await query.answer(
                 "⚠️ Bot couldn't DM you! Please tap the bot's profile and press Start.\nAlternatively, reply here with: /time 11 AM",
+                show_alert=True
+            )
+        return
+
+    # Feature 3: User clicked "MA" -> Prompt for Time & Location in DM
+    if data == "att_MA":
+        awaiting_ma_details.add(user.id)
+        try:
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=(
+                    f"💉 *Medical Appointment (MA) for {roster_name}:*\n\n"
+                    f"Please reply with your **appointment time & location** (e.g. `10:30 AM @ CGH` or `2:00 PM @ Polyclinic`)."
+                ),
+                parse_mode="Markdown"
+            )
+            await query.answer("📩 Sent MA prompt to your private chat with the bot!", show_alert=True)
+        except Exception:
+            await query.answer(
+                "⚠️ Bot couldn't DM you! Please tap the bot's profile and press Start.\nAlternatively, reply here with: /ma 10:30 AM @ CGH",
                 show_alert=True
             )
         return
@@ -704,7 +1015,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     await refresh_group_poll_message(context.bot)
 
-    # Feature 2: If user clicked MC or RSO, DM them asking if it's multi-day
+    # If user clicked MC or RSO, DM them asking for duration & medical status
     if raw_status in ("MC", "RSO"):
         try:
             await context.bot.send_message(
@@ -719,14 +1030,53 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
         except Exception:
             pass
 
+    # If user clicked RSI, DM them asking if they got LD / Excuse status
+    elif raw_status == "RSI":
+        try:
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=(
+                    f"🩺 *RSI Logged for {roster_name}*\n"
+                    f"Did the MO give you any Medical Status (e.g. LD / Excused RMJ)?"
+                ),
+                reply_markup=build_med_status_keyboard(),
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
+
 async def handle_private_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles direct plain-text messages sent to the bot for custom 'Others' or 'Time Off' reasons."""
+    """Handles direct plain-text messages sent to the bot for MA, custom status, Others, or Time Off."""
     user = update.message.from_user
     roster_name = resolve_roster_name(user)
     if not roster_name:
         return
 
     text = escape_md(update.message.text.strip())
+
+    # Pending MA time & location
+    if user.id in awaiting_ma_details:
+        ma_detail = f"MA ({text})"
+        await record_vote(roster_name, "MA", ma_detail, bot=context.bot)
+        awaiting_ma_details.remove(user.id)
+
+        await update.message.reply_text(
+            f"✅ *Recorded for {roster_name}:* `{ma_detail}`",
+            parse_mode="Markdown"
+        )
+        await refresh_group_poll_message(context.bot)
+        return
+
+    # Pending custom medical status label (e.g. Excused Boots)
+    if user.id in awaiting_custom_med_status:
+        awaiting_custom_med_status.remove(user.id)
+        pending_med_status_label[user.id] = text
+        await update.message.reply_text(
+            f"📅 How many days is your *{text}* valid for?",
+            reply_markup=build_med_status_days_keyboard(),
+            parse_mode="Markdown"
+        )
+        return
 
     if user.id in awaiting_custom_time:
         time_detail = f"TIME OFF (Until {text})"
@@ -772,9 +1122,11 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
         monthly_records.update(restored)
         save_monthly_records()
 
-        global ROSTER_USER_INFO, PREBOOKED_LEAVES
+        global ROSTER_USER_INFO, PREBOOKED_LEAVES, MEDICAL_STATUSES, ORD_DATES
         ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
         PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
+        MEDICAL_STATUSES = monthly_records.setdefault("_medical_statuses", {})
+        ORD_DATES = monthly_records.setdefault("_ord_dates", {})
         for name, info in ROSTER_USER_INFO.items():
             if info.get("id"):
                 USER_ID_MAP[info["id"]] = name
@@ -782,6 +1134,7 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_text(
             f"✅ *Backup Restored!*\n"
             f"• User IDs loaded: `{len(ROSTER_USER_INFO)}`\n"
+            f"• ORD dates loaded: `{len(ORD_DATES)}`\n"
             f"• Active leave bookings: `{sum(len(v) for v in PREBOOKED_LEAVES.values())}`",
             parse_mode="Markdown"
         )
@@ -811,6 +1164,30 @@ async def handle_custom_time_cmd(update: Update, context: ContextTypes.DEFAULT_T
     )
     await refresh_group_poll_message(context.bot)
 
+async def handle_ma_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Fallback group/DM command for MA: /ma 10:30 AM @ CGH"""
+    user = update.message.from_user
+    roster_name = resolve_roster_name(user)
+    if not roster_name:
+        return
+
+    if not context.args:
+        await update.message.reply_text("⚠️ Please specify time & clinic. Example: `/ma 10:30 AM @ CGH`", parse_mode="Markdown")
+        return
+
+    ma_str = escape_md(" ".join(context.args))
+    ma_detail = f"MA ({ma_str})"
+    await record_vote(roster_name, "MA", ma_detail, bot=context.bot)
+
+    if user.id in awaiting_ma_details:
+        awaiting_ma_details.remove(user.id)
+
+    await update.message.reply_text(
+        f"✅ *Recorded for {roster_name}:* `{ma_detail}`",
+        parse_mode="Markdown"
+    )
+    await refresh_group_poll_message(context.bot)
+
 async def handle_custom_other_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.message.from_user
     roster_name = resolve_roster_name(user)
@@ -833,6 +1210,102 @@ async def handle_custom_other_cmd(update: Update, context: ContextTypes.DEFAULT_
         parse_mode="Markdown"
     )
     await refresh_group_poll_message(context.bot)
+
+# Feature 4: Manual Medical Status commands (/status, /ld, /clearstatus)
+async def set_med_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Usage:
+      /status LD 7
+      /status Zane Excused RMJ 14
+    """
+    user = update.message.from_user
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text(
+            "⚠️ *Usage:* `/status <StatusLabel> <Days>`\n"
+            "Example: `/status LD 7` or `/status Zane Excused RMJ 14`",
+            parse_mode="Markdown"
+        )
+        return
+
+    maybe_member = match_roster_by_text(args[0])
+    if maybe_member:
+        target_person = maybe_member
+        rem_args = args[1:]
+    else:
+        target_person = resolve_roster_name(user)
+        rem_args = args
+
+    if not target_person or len(rem_args) < 2 or not rem_args[-1].isdigit():
+        await update.message.reply_text("⚠️ End the command with the number of days (e.g. `/status LD 7`).", parse_mode="Markdown")
+        return
+
+    days_valid = int(rem_args[-1])
+    label = escape_md(" ".join(rem_args[:-1]).strip())
+    start_dt = current_poll_date or datetime.now(SGT).date()
+    until_dt = start_dt + timedelta(days=max(1, days_valid) - 1)
+    until_str = until_dt.strftime("%Y-%m-%d")
+
+    MEDICAL_STATUSES[target_person] = {"label": label, "until": until_str}
+    save_monthly_records()
+    await refresh_group_poll_message(context.bot)
+
+    await update.message.reply_text(
+        f"🩺 *Medical Status Updated:* `{target_person}` → `[{label}]` (until `{until_str}`)",
+        parse_mode="Markdown"
+    )
+
+async def clear_med_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Clears active LD/medical status: /clearstatus or /clearstatus Zane"""
+    target_person = match_roster_by_text(context.args[0]) if context.args else resolve_roster_name(update.message.from_user)
+    if not target_person:
+        return
+    if target_person in MEDICAL_STATUSES:
+        del MEDICAL_STATUSES[target_person]
+        save_monthly_records()
+        await refresh_group_poll_message(context.bot)
+        await update.message.reply_text(f"🗑️ Cleared medical status badge for `{target_person}`.", parse_mode="Markdown")
+    else:
+        await update.message.reply_text(f"ℹ️ No active medical status found for `{target_person}`.", parse_mode="Markdown")
+
+# ORD Countdown Commands (/setord, /ord)
+async def set_ord_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /setord 2027-06-19  or  /setord Zane 2027-05-10"""
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "⚠️ *Usage:* `/setord YYYY-MM-DD` or `/setord Name YYYY-MM-DD`\nExample: `/setord 2027-06-19`",
+            parse_mode="Markdown"
+        )
+        return
+
+    maybe_member = match_roster_by_text(args[0])
+    if maybe_member and len(args) >= 2:
+        target_person = maybe_member
+        date_str = args[1]
+    else:
+        target_person = resolve_roster_name(update.message.from_user)
+        date_str = args[0]
+
+    if not target_person:
+        await update.message.reply_text("⚠️ Could not identify roster member.", parse_mode="Markdown")
+        return
+
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        await update.message.reply_text("⚠️ Invalid date format. Use `YYYY-MM-DD` (e.g. `2027-06-19`).", parse_mode="Markdown")
+        return
+
+    ORD_DATES[target_person] = date_str
+    save_monthly_records()
+    await update.message.reply_text(
+        f"🎖️ *ORD Date Saved:* `{target_person}` → `{date_str}`",
+        parse_mode="Markdown"
+    )
+
+async def ord_leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(build_ord_leaderboard_text(), parse_mode="Markdown")
 
 async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
@@ -959,7 +1432,7 @@ async def admin_mark_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: bool = False):
-    """Sends a clean dashboard report showing responses & non-responders for the 15-pax roster."""
+    """Sends a clean dashboard report showing responses, non-responders, and [LD] badges."""
     global summary_sent_for_current_poll
 
     now_sgt = datetime.now(SGT)
@@ -970,6 +1443,7 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: b
 
     summary_sent_for_current_poll = True
     today_str = now_sgt.strftime("%A, %d %b %Y").upper()
+    report_dt = current_poll_date or now_sgt.date()
 
     chat_id = TARGET_CHAT_ID
     total_personnel = len(ROSTER)
@@ -977,7 +1451,6 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: b
     valid_records = {name: attendance_records[name] for name in ROSTER if name in attendance_records}
     no_response_names = [name for name in ROSTER if name not in valid_records]
 
-    report_dt = current_poll_date or now_sgt.date()
     month_key = report_dt.strftime("%Y-%m")
     day_key = report_dt.strftime("%Y-%m-%d")
     for name in no_response_names:
@@ -988,7 +1461,7 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: b
     no_response_count = len(no_response_names)
 
     if not valid_records:
-        no_resp_str = ", ".join(f"`{n}`" for n in no_response_names)
+        no_resp_str = ", ".join(f"`{n}{get_active_med_badge(n, report_dt)}`" for n in no_response_names)
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
@@ -1012,7 +1485,9 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: b
 
     for entry in valid_records.values():
         disp = entry["status_display"]
-        categorized.setdefault(disp, []).append(entry["name"])
+        name = entry["name"]
+        badge = get_active_med_badge(name, report_dt)
+        categorized.setdefault(disp, []).append(f"{name}{badge}")
 
         base_key = entry["status_key"]
         cat = STATUS_CONFIG.get(base_key, {}).get("category", "leave")
@@ -1073,7 +1548,7 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: b
         summary += "🔴 *MEDICAL / UNEXCUSED ABSENCE*\n" + "\n\n".join(medical_entries) + "\n\n"
 
     if no_response_names:
-        pending_str = ", ".join(f"`{n}`" for n in no_response_names)
+        pending_str = ", ".join(f"`{n}{get_active_med_badge(n, report_dt)}`" for n in no_response_names)
         summary += f"⚠️ *NO RESPONSE ({no_response_count}):*\n    └ {pending_str}\n\n"
 
     nil_list = [key for key in STATUS_CONFIG if key not in recorded_keys]
@@ -1186,11 +1661,16 @@ def main():
     # Callback & Voting Handlers
     app.add_handler(CallbackQueryHandler(handle_button_click))
     app.add_handler(CommandHandler("time", handle_custom_time_cmd))
+    app.add_handler(CommandHandler("ma", handle_ma_cmd))
     app.add_handler(CommandHandler("other", handle_custom_other_cmd))
 
-    # New Feature Commands
+    # Leave, Medical Status, ORD & Admin Commands
     app.add_handler(CommandHandler("leave", prebook_leave_cmd))
     app.add_handler(CommandHandler("cancelleave", cancel_leave_cmd))
+    app.add_handler(CommandHandler(["status", "ld"], set_med_status_cmd))
+    app.add_handler(CommandHandler("clearstatus", clear_med_status_cmd))
+    app.add_handler(CommandHandler("setord", set_ord_cmd))
+    app.add_handler(CommandHandler("ord", ord_leaderboard_cmd))
     app.add_handler(CommandHandler("mark", admin_mark_cmd))
     app.add_handler(CommandHandler("mystats", my_stats_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
@@ -1205,7 +1685,7 @@ def main():
     # Restore backup JSON file uploaded in private chat
     app.add_handler(MessageHandler(filters.Document.ALL, handle_backup_restore_file))
 
-    # Catch direct text messages in PM for "Others" or "Time Off"
+    # Catch direct text messages in PM for MA, custom status, Others, or Time Off
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_private_text_reply))
 
     # Production Scheduler
@@ -1239,7 +1719,7 @@ def main():
         kwargs={'context': app}
     )
 
-    # 4. Daily check at 6:00 PM SGT to auto-post finalized CSV on the last day of each month
+    # 4. Daily check at 6:00 PM SGT to auto-post finalized CSV & Chao Keng awards on the last day of each month
     scheduler.add_job(
         check_and_send_month_end_report,
         CronTrigger(hour=18, minute=0, timezone=SGT),
