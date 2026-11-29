@@ -476,7 +476,7 @@ async def refresh_group_poll_message(bot):
         pass
 
 async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool = False):
-    """Sends the daily attendance poll targeting the NEXT day's attendance (skips SG Public Holidays)."""
+    """Sends the daily attendance poll, unpins the previous day's poll, and pins the new poll."""
     global current_poll_message_id, current_poll_date, summary_sent_for_current_poll, announcement_sent
 
     now_sgt = datetime.now(SGT)
@@ -528,6 +528,17 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
         )
         return
 
+    # Unpin previous day's poll before posting the new day's poll
+    prev_pinned_id = current_poll_message_id or monthly_records.get("_pinned_poll_id")
+    if prev_pinned_id:
+        try:
+            await context.bot.unpin_chat_message(
+                chat_id=TARGET_CHAT_ID,
+                message_id=prev_pinned_id
+            )
+        except TelegramError:
+            pass
+
     attendance_records.clear()
     awaiting_custom_time.clear()
     awaiting_custom_others.clear()
@@ -552,6 +563,18 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
         parse_mode="Markdown"
     )
     current_poll_message_id = msg.message_id
+    monthly_records["_pinned_poll_id"] = msg.message_id
+    save_monthly_records()
+
+    # Auto-pin the new day's poll silently
+    try:
+        await context.bot.pin_chat_message(
+            chat_id=TARGET_CHAT_ID,
+            message_id=msg.message_id,
+            disable_notification=True
+        )
+    except TelegramError as e:
+        logger.warning(f"Could not pin poll message (ensure bot has Pin Messages permission): {e}")
 
 def get_personal_monthly_stats(roster_name: str, target_dt: datetime = None) -> str:
     """Computes a member's attendance breakdown for the current month."""
