@@ -3,6 +3,7 @@ import io
 import csv
 import html
 import json
+import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta, date
@@ -20,6 +21,13 @@ from telegram.ext import (
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+# Logging setup
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
 # Timezone setup
 SGT = pytz.timezone('Asia/Singapore')
 
@@ -29,6 +37,9 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"Bot is online.")
+
+    def log_message(self, format, *args):
+        pass  # Keep Render logs clean from health check pings
 
 def run_health_check_server():
     port = int(os.getenv("PORT", 8080))
@@ -128,25 +139,27 @@ def load_monthly_records():
     if os.path.exists(MONTHLY_DB_FILE):
         try:
             with open(MONTHLY_DB_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            logger.warning(f"Could not load {MONTHLY_DB_FILE}: {e}")
     return {}
 
 def save_monthly_records():
     try:
         with open(MONTHLY_DB_FILE, "w", encoding="utf-8") as f:
             json.dump(monthly_records, f, indent=2)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"Could not save {MONTHLY_DB_FILE}: {e}")
 
 monthly_records = load_monthly_records()
 
 # Persistent sub-stores inside monthly_attendance.json
 ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
 PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
-MEDICAL_STATUSES = monthly_records.setdefault("_medical_statuses", {})  # { "Zane": {"label": "LD", "until": "2026-12-06"} }
-ORD_DATES = monthly_records.setdefault("_ord_dates", {})                # { "Kenneth": "2027-06-19" }
+MEDICAL_STATUSES = monthly_records.setdefault("_medical_statuses", {})
+ORD_DATES = monthly_records.setdefault("_ord_dates", {})
 
 for uid, r_name in USER_ID_MAP.items():
     ROSTER_USER_INFO.setdefault(r_name, {"id": uid, "username": None})
@@ -199,10 +212,10 @@ def get_active_med_badge(roster_name: str, ref_date: date = None) -> str:
     """Returns ' [LD]' if member has an active medical status on ref_date, else ''."""
     check_dt = ref_date or current_poll_date or datetime.now(SGT).date()
     info = MEDICAL_STATUSES.get(roster_name)
-    if not info:
+    if not info or not isinstance(info, dict):
         return ""
-    if check_dt.strftime("%Y-%m-%d") <= info["until"]:
-        return f" [{escape_md(info['label'])}]"
+    if check_dt.strftime("%Y-%m-%d") <= info.get("until", ""):
+        return f" [{escape_md(info.get('label', 'LD'))}]"
     return ""
 
 def get_prebooked_status_for_date(roster_name: str, target_date: date):
@@ -219,7 +232,7 @@ def cleanup_expired_records(today_date: date):
     today_str = today_date.strftime("%Y-%m-%d")
     changed = False
     for name in list(PREBOOKED_LEAVES.keys()):
-        active = [e for e in PREBOOKED_LEAVES[name] if e["end"] >= today_str]
+        active = [e for e in PREBOOKED_LEAVES[name] if e.get("end", "") >= today_str]
         if len(active) != len(PREBOOKED_LEAVES[name]):
             changed = True
             if active:
@@ -228,7 +241,7 @@ def cleanup_expired_records(today_date: date):
                 del PREBOOKED_LEAVES[name]
 
     for name in list(MEDICAL_STATUSES.keys()):
-        if MEDICAL_STATUSES[name]["until"] < today_str:
+        if MEDICAL_STATUSES[name].get("until", "") < today_str:
             del MEDICAL_STATUSES[name]
             changed = True
 
@@ -393,7 +406,7 @@ def build_mc_duration_keyboard(med_type: str):
     ])
 
 def build_med_status_keyboard():
-    """Feature 4: Prompts RSI/RSO users in DM if they were given LD or an excuse."""
+    """Prompts RSI/RSO users in DM if they were given LD or an excuse."""
     keyboard = [
         [InlineKeyboardButton("✅ None (No Status)", callback_data="medstat_NONE")],
     ]
@@ -483,7 +496,7 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
                 parse_mode="HTML"
             )
         except TelegramError as e:
-            print(f"Announcement failed: {e}")
+            logger.warning(f"Announcement failed: {e}")
 
     # Skip Singapore Public Holidays unless manually forced via /poll
     if not force and target_iso in SG_PUBLIC_HOLIDAYS:
@@ -538,7 +551,10 @@ def get_personal_monthly_stats(roster_name: str, target_dt: datetime = None) -> 
     status_breakdown = {}
 
     for d_str in sorted(month_data.keys()):
-        status_disp = month_data[d_str].get(roster_name)
+        day_map = month_data[d_str]
+        if not isinstance(day_map, dict):
+            continue
+        status_disp = day_map.get(roster_name)
         if not status_disp or status_disp in ("-", "PH"):
             continue
         if status_disp == "NO RESPONSE":
@@ -559,7 +575,7 @@ def get_personal_monthly_stats(roster_name: str, target_dt: datetime = None) -> 
             l_count += 1
 
     active_med = MEDICAL_STATUSES.get(roster_name)
-    med_line = f"\n🩺 Active Status: {active_med['label']} (until {active_med['until']})" if active_med else ""
+    med_line = f"\n🩺 Active Status: {active_med['label']} (until {active_med['until']})" if isinstance(active_med, dict) else ""
     details = ", ".join(f"{k}: {v}" for k, v in status_breakdown.items()) or "None yet"
 
     return (
@@ -656,6 +672,8 @@ def build_month_end_awards_text(target_dt: datetime) -> str:
         active_days = 0
 
         for d_str, day_map in month_data.items():
+            if not isinstance(day_map, dict):
+                continue
             disp = day_map.get(person)
             if not disp or disp in ("-", "PH"):
                 continue
@@ -722,7 +740,7 @@ async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime
     filename = f"Attendance_{now_sgt.strftime('%B_%Y')}.csv"
 
     month_data = monthly_records.get(month_key, {})
-    sorted_dates = sorted(month_data.keys())
+    sorted_dates = sorted(k for k, v in month_data.items() if isinstance(v, dict))
 
     date_headers = []
     for d_str in sorted_dates:
@@ -782,7 +800,7 @@ async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime
         parse_mode="Markdown"
     )
 
-    # Also post the Top Attendance & Chao Keng Awards summary!
+    # Also post the Top Attendance & Chao Keng Awards summary
     awards_text = build_month_end_awards_text(now_sgt)
     if awards_text:
         await bot.send_message(
@@ -875,7 +893,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
                 )
         return
 
-    # Feature 4: Handle Medical Status selection (LD / Excused RMJ / etc.)
+    # Handle Medical Status selection (LD / Excused RMJ / etc.)
     if data.startswith("medstat_"):
         chosen = data.replace("medstat_", "")
         if chosen == "NONE":
@@ -937,7 +955,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             )
         return
 
-    # Feature 3: User clicked "MA" -> Prompt for Time & Location in DM
+    # User clicked "MA" -> Prompt for Time & Location in DM
     if data == "att_MA":
         awaiting_ma_details.add(user.id)
         try:
@@ -945,7 +963,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
                 chat_id=user.id,
                 text=(
                     f"💉 *Medical Appointment (MA) for {roster_name}:*\n\n"
-                    f"Please reply with your **appointment time & location** (e.g. `10:30 AM @ CGH` or `2:00 PM @ Polyclinic`)."
+                    f"Please reply with your *appointment time & location* (e.g. `10:30 AM @ CGH` or `2:00 PM @ Polyclinic`)."
                 ),
                 parse_mode="Markdown"
             )
@@ -1128,7 +1146,7 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
         MEDICAL_STATUSES = monthly_records.setdefault("_medical_statuses", {})
         ORD_DATES = monthly_records.setdefault("_ord_dates", {})
         for name, info in ROSTER_USER_INFO.items():
-            if info.get("id"):
+            if isinstance(info, dict) and info.get("id"):
                 USER_ID_MAP[info["id"]] = name
 
         await update.message.reply_text(
@@ -1211,7 +1229,7 @@ async def handle_custom_other_cmd(update: Update, context: ContextTypes.DEFAULT_
     )
     await refresh_group_poll_message(context.bot)
 
-# Feature 4: Manual Medical Status commands (/status, /ld, /clearstatus)
+# Manual Medical Status commands (/status, /ld, /clearstatus)
 async def set_med_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Usage:
@@ -1583,9 +1601,9 @@ async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE, force: bool =
     for name in non_responders:
         safe_name = html.escape(name)
         user_info = ROSTER_USER_INFO.get(name)
-        if user_info and user_info.get("id"):
+        if isinstance(user_info, dict) and user_info.get("id"):
             mentions.append(f'<a href="tg://user?id={user_info["id"]}">{safe_name}</a>')
-        elif user_info and user_info.get("username"):
+        elif isinstance(user_info, dict) and user_info.get("username"):
             mentions.append(f"@{html.escape(user_info['username'])}")
         else:
             mentions.append(f"<code>{safe_name}</code>")
@@ -1603,7 +1621,7 @@ async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE, force: bool =
             parse_mode="HTML"
         )
     except Exception as e:
-        print(f"Failed to send reminder: {e}")
+        logger.warning(f"Failed to send reminder: {e}")
 
 async def send_backup_to_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int = BACKUP_ADMIN_ID):
     """Sends monthly_attendance.json to admin DM so Render redeploys never lose data."""
@@ -1619,7 +1637,7 @@ async def send_backup_to_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int 
                 parse_mode="Markdown"
             )
     except Exception as e:
-        print(f"Backup failed: {e}")
+        logger.warning(f"Backup failed: {e}")
 
 # 3. Command Handlers
 async def test_poll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1644,7 +1662,7 @@ async def get_ids_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = []
     for name in ROSTER:
         info = ROSTER_USER_INFO.get(name)
-        if info and info.get("id"):
+        if isinstance(info, dict) and info.get("id"):
             lines.append(f'{info["id"]}: "{name}",')
     if lines:
         text = "Copy this into USER_ID_MAP:\n\nUSER_ID_MAP = {\n    " + "\n    ".join(lines) + "\n}"
