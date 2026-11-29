@@ -3,10 +3,9 @@ import io
 import csv
 import html
 import json
-import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 import pytz
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
@@ -41,6 +40,7 @@ threading.Thread(target=run_health_check_server, daemon=True).start()
 # 2. Configuration & State Management
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 TARGET_CHAT_ID = int(os.getenv("TARGET_CHAT_ID", "0"))
+BACKUP_ADMIN_ID = 6298329418  # Receives automatic Friday backup JSON in DM
 
 # Official 15-Pax Roster (Canonical display names)
 ROSTER = [
@@ -64,6 +64,18 @@ ROSTER = [
 # Paste the output of /getids here so IDs survive fresh Render deploys
 USER_ID_MAP = {
     6298329418: "Kenneth",
+}
+
+# Singapore Public Holidays (YYYY-MM-DD) - Skips poll, reminder & summary automatically
+SG_PUBLIC_HOLIDAYS = {
+    # 2026
+    "2026-01-01", "2026-02-17", "2026-02-18", "2026-03-21", "2026-04-03",
+    "2026-05-01", "2026-05-27", "2026-05-31", "2026-06-01", "2026-08-09",
+    "2026-08-10", "2026-11-08", "2026-11-09", "2026-12-25",
+    # 2027
+    "2027-01-01", "2027-02-06", "2027-02-07", "2027-02-08", "2027-03-10",
+    "2027-03-26", "2027-05-01", "2027-05-16", "2027-05-20", "2027-08-09",
+    "2027-10-29", "2027-12-25",
 }
 
 # Attendance Status Options
@@ -97,8 +109,8 @@ awaiting_custom_time = set()
 awaiting_custom_others = set()
 current_poll_message_id = None
 current_poll_date = None  # datetime.date object for the active poll
+summary_sent_for_current_poll = False
 
-# Monthly attendance log: { "YYYY-MM": { "YYYY-MM-DD": { "Kenneth": "PRESENT", ... } } }
 MONTHLY_DB_FILE = "monthly_attendance.json"
 
 def load_monthly_records():
@@ -119,17 +131,27 @@ def save_monthly_records():
 
 monthly_records = load_monthly_records()
 
-# Initialize ROSTER_USER_INFO from saved file + hardcoded USER_ID_MAP
-ROSTER_USER_INFO = monthly_records.get("_user_info", {})
+# Persistent sub-stores inside monthly_attendance.json
+ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
+PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
+# Structure of PREBOOKED_LEAVES: { "Zane": [ {"start": "2026-12-01", "end": "2026-12-05", "status_key": "OS", "status_display": "OS"} ] }
+
 for uid, r_name in USER_ID_MAP.items():
     ROSTER_USER_INFO.setdefault(r_name, {"id": uid, "username": None})
 
 def save_user_info(roster_name: str, user_id: int, username: str | None):
-    """Caches Telegram user ID and username both in memory and in monthly_attendance.json."""
     USER_ID_MAP[user_id] = roster_name
     ROSTER_USER_INFO[roster_name] = {"id": user_id, "username": username}
     monthly_records["_user_info"] = ROSTER_USER_INFO
     save_monthly_records()
+
+def match_roster_by_text(name_input: str) -> str | None:
+    """Finds canonical roster name from a typed string (case-insensitive)."""
+    cleaned = name_input.strip().lower()
+    for r_name in ROSTER:
+        if r_name.lower() == cleaned:
+            return r_name
+    return None
 
 def resolve_roster_name(user) -> str | None:
     """Matches a Telegram user to one of the 15 roster names. Also caches user IDs and usernames."""
@@ -155,8 +177,35 @@ def resolve_roster_name(user) -> str | None:
 
     return None
 
-def record_vote(roster_name: str, status_key: str, status_display: str):
-    """Saves a roster member's vote for both today's report and the monthly sheet."""
+def get_prebooked_status_for_date(roster_name: str, target_date: date):
+    """Returns (status_key, status_display) if the member has pre-booked leave covering target_date."""
+    target_str = target_date.strftime("%Y-%m-%d")
+    entries = PREBOOKED_LEAVES.get(roster_name, [])
+    for entry in entries:
+        if entry["start"] <= target_str <= entry["end"]:
+            return entry["status_key"], entry["status_display"]
+    return None
+
+def cleanup_expired_leaves(today_date: date):
+    """Removes pre-booked leave entries whose end date has passed."""
+    today_str = today_date.strftime("%Y-%m-%d")
+    changed = False
+    for name in list(PREBOOKED_LEAVES.keys()):
+        active = [e for e in PREBOOKED_LEAVES[name] if e["end"] >= today_str]
+        if len(active) != len(PREBOOKED_LEAVES[name]):
+            changed = True
+            if active:
+                PREBOOKED_LEAVES[name] = active
+            else:
+                del PREBOOKED_LEAVES[name]
+    if changed:
+        save_monthly_records()
+
+async def record_vote(roster_name: str, status_key: str, status_display: str, bot=None, is_admin_override: bool = False):
+    """Saves a roster member's vote, updates live poll, and sends a late-update alert if after summary."""
+    prev_entry = attendance_records.get(roster_name)
+    prev_status = prev_entry["status_display"] if prev_entry else "NO RESPONSE"
+
     attendance_records[roster_name] = {
         "name": roster_name,
         "status_key": status_key,
@@ -169,6 +218,53 @@ def record_vote(roster_name: str, status_key: str, status_display: str):
 
     monthly_records.setdefault(month_key, {}).setdefault(day_key, {})[roster_name] = status_display
     save_monthly_records()
+
+    # Feature 5: Alert group if someone changes/submits status AFTER the 7:30 AM summary was sent
+    if bot and summary_sent_for_current_poll and not is_admin_override and prev_status != status_display:
+        try:
+            await bot.send_message(
+                chat_id=TARGET_CHAT_ID,
+                text=f"🔄 **Late Update:** `{roster_name}` changed status from `{prev_status}` → `{status_display}`",
+                parse_mode="Markdown"
+            )
+        except TelegramError:
+            pass
+
+def build_poll_text() -> str:
+    """Feature 2: Builds the poll message text including the live real-time status board."""
+    poll_dt = current_poll_date or (datetime.now(SGT) + timedelta(days=1)).date()
+    target_date_str = poll_dt.strftime("%A, %d %b %Y").upper()
+
+    grouped = {}
+    for name in ROSTER:
+        if name in attendance_records:
+            disp = attendance_records[name]["status_display"]
+            base_key = attendance_records[name]["status_key"]
+            grouped.setdefault((base_key, disp), []).append(name)
+
+    pending_names = [name for name in ROSTER if name not in attendance_records]
+
+    lines = [
+        f"📌 **DAILY ATTENDANCE DECLARATION**",
+        f"📅 **FOR: {target_date_str}**",
+        f"═══════════════════════════",
+    ]
+
+    if grouped:
+        lines.append(f"📋 **LIVE RESPONSES ({len(attendance_records)}/{len(ROSTER)}):**")
+        for (base_key, disp), names in grouped.items():
+            emoji = STATUS_CONFIG.get(base_key, {}).get("emoji", "🔹")
+            lines.append(f"{emoji} **{disp}** ({len(names)}): {', '.join(names)}")
+        lines.append("")
+
+    if pending_names:
+        lines.append(f"⏳ **Pending ({len(pending_names)}):** {', '.join(pending_names)}")
+    else:
+        lines.append("✅ **All 15 personnel have responded!**")
+
+    lines.append("───────────────────────────")
+    lines.append("Tap an option below to declare or update your status:")
+    return "\n".join(lines)
 
 def build_poll_keyboard():
     """Generates inline buttons in a clean 2-column layout with live counters."""
@@ -216,54 +312,121 @@ def build_time_off_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 def build_report_keyboard():
-    """Adds the monthly sheet generator button below the daily report."""
+    """Feature 6: Adds Monthly Sheet + Personal Stats buttons below the daily report."""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 Generate Monthly Attendance Sheet", callback_data="gen_monthly_sheet")]
+        [InlineKeyboardButton("📊 Generate Monthly Attendance Sheet", callback_data="gen_monthly_sheet")],
+        [InlineKeyboardButton("👤 My Stats (This Month)", callback_data="my_personal_stats")],
     ])
 
-async def refresh_group_poll_markup(bot):
-    """Safely updates the group poll button counters without crashing on rate limits."""
+async def refresh_group_poll_message(bot):
+    """Updates both the live status text and button counters on the active poll message."""
     if not current_poll_message_id:
         return
     try:
-        await bot.edit_message_reply_markup(
+        await bot.edit_message_text(
             chat_id=TARGET_CHAT_ID,
             message_id=current_poll_message_id,
-            reply_markup=build_poll_keyboard()
+            text=build_poll_text(),
+            reply_markup=build_poll_keyboard(),
+            parse_mode="Markdown"
         )
     except TelegramError:
         pass
 
-async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE):
-    """Sends the daily attendance poll targeting the NEXT day's attendance."""
-    global current_poll_message_id, current_poll_date
+async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool = False):
+    """Sends the daily attendance poll targeting the NEXT day's attendance (skips SG Public Holidays)."""
+    global current_poll_message_id, current_poll_date, summary_sent_for_current_poll
+
+    target_dt = datetime.now(SGT) + timedelta(days=1)
+    target_date = target_dt.date()
+    target_iso = target_date.strftime("%Y-%m-%d")
+
+    # Feature 4: Skip Singapore Public Holidays unless manually forced via /poll
+    if not force and target_iso in SG_PUBLIC_HOLIDAYS:
+        month_key = target_date.strftime("%Y-%m")
+        for person in ROSTER:
+            monthly_records.setdefault(month_key, {}).setdefault(target_iso, {})[person] = "PH"
+        save_monthly_records()
+        await context.bot.send_message(
+            chat_id=TARGET_CHAT_ID,
+            text=f"🇸🇬 **Public Holiday Tomorrow ({target_date.strftime('%d %b %Y')})** — No attendance poll needed!",
+            parse_mode="Markdown"
+        )
+        return
 
     attendance_records.clear()
     awaiting_custom_time.clear()
     awaiting_custom_others.clear()
+    current_poll_date = target_date
+    summary_sent_for_current_poll = False
 
-    # Calculate target date (Tomorrow SGT)
-    target_dt = datetime.now(SGT) + timedelta(days=1)
-    current_poll_date = target_dt.date()
-    target_date_str = target_dt.strftime("%A, %d %b %Y").upper()
+    cleanup_expired_leaves(datetime.now(SGT).date())
 
-    poll_text = (
-        f"📌 **DAILY ATTENDANCE DECLARATION**\n"
-        f"📅 **FOR: {target_date_str}**\n"
-        f"═══════════════════════════\n"
-        f"Please select your status by tapping an option below:"
-    )
+    # Feature 1: Auto-fill anyone who has pre-booked leave for tomorrow
+    for person in ROSTER:
+        prebooked = get_prebooked_status_for_date(person, target_date)
+        if prebooked:
+            st_key, st_disp = prebooked
+            await record_vote(person, st_key, st_disp)
 
     msg = await context.bot.send_message(
         chat_id=TARGET_CHAT_ID,
-        text=poll_text,
+        text=build_poll_text(),
         reply_markup=build_poll_keyboard(),
         parse_mode="Markdown"
     )
     current_poll_message_id = msg.message_id
 
+def get_personal_monthly_stats(roster_name: str, target_dt: datetime = None) -> str:
+    """Computes a member's attendance breakdown for the current month."""
+    now_sgt = target_dt or datetime.now(SGT)
+    month_key = now_sgt.strftime("%Y-%m")
+    month_label = now_sgt.strftime("%B %Y")
+    month_data = monthly_records.get(month_key, {})
+
+    p_count = 0
+    l_count = 0
+    m_count = 0
+    late_count = 0
+    nr_count = 0
+    status_breakdown = {}
+
+    for d_str in sorted(month_data.keys()):
+        status_disp = month_data[d_str].get(roster_name)
+        if not status_disp or status_disp in ("-", "PH"):
+            continue
+        if status_disp == "NO RESPONSE":
+            nr_count += 1
+            continue
+
+        base_key = status_disp.split(" (")[0]
+        status_breakdown[base_key] = status_breakdown.get(base_key, 0) + 1
+
+        if base_key == "Late":
+            late_count += 1
+        cat = STATUS_CONFIG.get(base_key, {}).get("category", "leave")
+        if cat == "present":
+            p_count += 1
+        elif cat == "medical":
+            m_count += 1
+        else:
+            l_count += 1
+
+    details = ", ".join(f"{k}: {v}" for k, v in status_breakdown.items()) or "None yet"
+    return (
+        f"👤 {roster_name} — {month_label}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🟢 Present: {p_count} day(s)\n"
+        f"🌴 Leave / Off: {l_count} day(s)\n"
+        f"🏥 Medical: {m_count} day(s)\n"
+        f"⏰ Late: {late_count} day(s)\n"
+        f"⚠️ No Response: {nr_count} day(s)\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"Breakdown: {details}"
+    )
+
 async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime = None):
-    """Builds a clean, simple CSV spreadsheet for the month's attendance across all 15 personnel."""
+    """Builds a clean CSV spreadsheet for the month's attendance across all 15 personnel."""
     now_sgt = target_dt or datetime.now(SGT)
     month_key = now_sgt.strftime("%Y-%m")
     month_label = now_sgt.strftime("%B %Y")
@@ -272,7 +435,6 @@ async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime
     month_data = monthly_records.get(month_key, {})
     sorted_dates = sorted(month_data.keys())
 
-    # Format date headers cleanly (e.g., "01 Nov")
     date_headers = []
     for d_str in sorted_dates:
         try:
@@ -283,11 +445,8 @@ async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime
 
     output = io.StringIO()
     writer = csv.writer(output)
-
-    # Header row
     writer.writerow(["Name", "Present", "Leave / Off", "Medical", "No Response"] + date_headers)
 
-    # One row per person in the 15-pax roster
     for person in ROSTER:
         p_count = 0
         l_count = 0
@@ -299,7 +458,7 @@ async def generate_and_send_monthly_sheet(bot, chat_id: int, target_dt: datetime
             status_disp = month_data.get(d_str, {}).get(person, "-")
             daily_cells.append(status_disp)
 
-            if status_disp == "-":
+            if status_disp in ("-", "PH"):
                 continue
             elif status_disp == "NO RESPONSE":
                 nr_count += 1
@@ -339,20 +498,24 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = query.from_user
     data = query.data
 
-    # Allow anyone in the chat to generate the monthly attendance sheet
     if data == "gen_monthly_sheet":
         await query.answer("⏳ Generating monthly attendance sheet...", show_alert=False)
         target_chat = query.message.chat_id if query.message else TARGET_CHAT_ID
         await generate_and_send_monthly_sheet(context.bot, target_chat)
         return
 
-    # Check if user belongs to the 15-person roster
     roster_name = resolve_roster_name(user)
     if not roster_name:
         await query.answer(
-            "⚠️ You are not in the 15-pax attendance roster, so your vote is not recorded.",
+            "⚠️ You are not in the 15-pax attendance roster.",
             show_alert=True
         )
+        return
+
+    # Feature 6: Personal Stats Pop-Up Button
+    if data == "my_personal_stats":
+        stats_text = get_personal_monthly_stats(roster_name)
+        await query.answer(stats_text, show_alert=True)
         return
 
     # User clicked "TIME OFF" -> Send DM
@@ -409,26 +572,19 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
 
         time_detail = f"TIME OFF ({sub_action})"
-        record_vote(roster_name, "TIME OFF", time_detail)
+        await record_vote(roster_name, "TIME OFF", time_detail, bot=context.bot)
         await query.answer(text=f"⏱️ Logged: {time_detail}", show_alert=False)
         await query.edit_message_text(f"✅ **Recorded:** `{time_detail}`", parse_mode="Markdown")
-        await refresh_group_poll_markup(context.bot)
+        await refresh_group_poll_message(context.bot)
         return
 
     # Standard Button Click in Group
     status = data.replace("att_", "")
-    record_vote(roster_name, status, status)
+    await record_vote(roster_name, status, status, bot=context.bot)
 
     emoji = STATUS_CONFIG.get(status, {}).get("emoji", "👍")
-
-    # ALWAYS answer the query FIRST so the button stops loading immediately
     await query.answer(text=f"{emoji} Logged: {status} ({roster_name})", show_alert=False)
-
-    # Edit UI in a safe block that swallows Telegram edit rate-limit errors
-    try:
-        await query.edit_message_reply_markup(reply_markup=build_poll_keyboard())
-    except TelegramError:
-        pass
+    await refresh_group_poll_message(context.bot)
 
 async def handle_private_text_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles direct plain-text messages sent to the bot for custom 'Others' or 'Time Off' reasons."""
@@ -439,23 +595,21 @@ async def handle_private_text_reply(update: Update, context: ContextTypes.DEFAUL
 
     text = update.message.text.strip()
 
-    # Handle pending "Custom Time Off" entry
     if user.id in awaiting_custom_time:
         time_detail = f"TIME OFF (Until {text})"
-        record_vote(roster_name, "TIME OFF", time_detail)
+        await record_vote(roster_name, "TIME OFF", time_detail, bot=context.bot)
         awaiting_custom_time.remove(user.id)
 
         await update.message.reply_text(
             f"✅ **Recorded for {roster_name}:** `{time_detail}`",
             parse_mode="Markdown"
         )
-        await refresh_group_poll_markup(context.bot)
+        await refresh_group_poll_message(context.bot)
         return
 
-    # Handle pending "Others" entry
     if user.id in awaiting_custom_others or update.message.chat.type == "private":
         other_detail = f"Others ({text})"
-        record_vote(roster_name, "Others", other_detail)
+        await record_vote(roster_name, "Others", other_detail, bot=context.bot)
         if user.id in awaiting_custom_others:
             awaiting_custom_others.remove(user.id)
 
@@ -463,10 +617,46 @@ async def handle_private_text_reply(update: Update, context: ContextTypes.DEFAUL
             f"✅ **Recorded for {roster_name}:** `{other_detail}`",
             parse_mode="Markdown"
         )
-        await refresh_group_poll_markup(context.bot)
+        await refresh_group_poll_message(context.bot)
+
+async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Feature 7: Restores monthly_attendance.json when a backup JSON file is uploaded in DM."""
+    if update.message.chat.type != "private":
+        return
+    doc = update.message.document
+    if not doc or not doc.file_name.endswith(".json"):
+        return
+
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        raw_bytes = await tg_file.download_as_bytearray()
+        restored = json.loads(raw_bytes.decode("utf-8"))
+
+        if not isinstance(restored, dict):
+            raise ValueError("Invalid JSON format")
+
+        monthly_records.clear()
+        monthly_records.update(restored)
+        save_monthly_records()
+
+        # Re-link in-memory references
+        global ROSTER_USER_INFO, PREBOOKED_LEAVES
+        ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
+        PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
+        for name, info in ROSTER_USER_INFO.items():
+            if info.get("id"):
+                USER_ID_MAP[info["id"]] = name
+
+        await update.message.reply_text(
+            f"✅ **Backup Restored!**\n"
+            f"• User IDs loaded: `{len(ROSTER_USER_INFO)}`\n"
+            f"• Active leave bookings: `{sum(len(v) for v in PREBOOKED_LEAVES.values())}`",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Failed to restore backup: `{e}`", parse_mode="Markdown")
 
 async def handle_custom_time_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles custom time commands like /time 11:30 AM."""
     user = update.message.from_user
     roster_name = resolve_roster_name(user)
     if not roster_name:
@@ -478,7 +668,7 @@ async def handle_custom_time_cmd(update: Update, context: ContextTypes.DEFAULT_T
 
     time_str = " ".join(context.args)
     time_detail = f"TIME OFF (Until {time_str})"
-    record_vote(roster_name, "TIME OFF", time_detail)
+    await record_vote(roster_name, "TIME OFF", time_detail, bot=context.bot)
 
     if user.id in awaiting_custom_time:
         awaiting_custom_time.remove(user.id)
@@ -487,10 +677,9 @@ async def handle_custom_time_cmd(update: Update, context: ContextTypes.DEFAULT_T
         f"✅ **Recorded for {roster_name}:** `{time_detail}`",
         parse_mode="Markdown"
     )
-    await refresh_group_poll_markup(context.bot)
+    await refresh_group_poll_message(context.bot)
 
 async def handle_custom_other_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles custom 'Others' commands like /other Off-in-Lieu."""
     user = update.message.from_user
     roster_name = resolve_roster_name(user)
     if not roster_name:
@@ -502,7 +691,7 @@ async def handle_custom_other_cmd(update: Update, context: ContextTypes.DEFAULT_
 
     other_reason = " ".join(context.args)
     other_detail = f"Others ({other_reason})"
-    record_vote(roster_name, "Others", other_detail)
+    await record_vote(roster_name, "Others", other_detail, bot=context.bot)
 
     if user.id in awaiting_custom_others:
         awaiting_custom_others.remove(user.id)
@@ -511,21 +700,157 @@ async def handle_custom_other_cmd(update: Update, context: ContextTypes.DEFAULT_
         f"✅ **Recorded for {roster_name}:** `{other_detail}`",
         parse_mode="Markdown"
     )
-    await refresh_group_poll_markup(context.bot)
+    await refresh_group_poll_message(context.bot)
 
-async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
+# Feature 1: Multi-Day Leave Pre-Booking
+async def prebook_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Usage:
+      /leave 2026-12-01 to 2026-12-05 OS
+      /leave Zane 2026-12-01 to 2026-12-05 OC
+    """
+    user = update.message.from_user
+    args = context.args or []
+
+    if len(args) < 4:
+        await update.message.reply_text(
+            "⚠️ **Usage:**\n"
+            "`/leave YYYY-MM-DD to YYYY-MM-DD STATUS`\n"
+            "Example: `/leave 2026-12-01 to 2026-12-05 OS`\n"
+            "Or for someone else: `/leave Zane 2026-12-01 to 2026-12-05 OC`",
+            parse_mode="Markdown"
+        )
+        return
+
+    # Determine if first argument is a roster name or start date
+    maybe_member = match_roster_by_text(args[0])
+    if maybe_member:
+        target_person = maybe_member
+        date_args = args[1:]
+    else:
+        target_person = resolve_roster_name(user)
+        date_args = args
+
+    if not target_person:
+        await update.message.reply_text("⚠️ Could not identify roster member.", parse_mode="Markdown")
+        return
+
+    if len(date_args) < 4 or date_args[1].lower() != "to":
+        await update.message.reply_text("⚠️ Format must be: `YYYY-MM-DD to YYYY-MM-DD STATUS`", parse_mode="Markdown")
+        return
+
+    start_str, end_str = date_args[0], date_args[2]
+    raw_status = " ".join(date_args[3:]).strip()
+
+    try:
+        start_dt = datetime.strptime(start_str, "%Y-%m-%d").date()
+        end_dt = datetime.strptime(end_str, "%Y-%m-%d").date()
+        if end_dt < start_dt:
+            raise ValueError("End date is before start date")
+    except ValueError:
+        await update.message.reply_text("⚠️ Invalid dates. Use `YYYY-MM-DD` (e.g. `2026-12-01`).", parse_mode="Markdown")
+        return
+
+    # Match against STATUS_CONFIG (case-insensitive), or store as Others(...)
+    matched_key = next((k for k in STATUS_CONFIG if k.lower() == raw_status.lower()), None)
+    if matched_key:
+        status_key = matched_key
+        status_display = matched_key
+    else:
+        status_key = "Others"
+        status_display = f"Others ({raw_status})"
+
+    PREBOOKED_LEAVES.setdefault(target_person, []).append({
+        "start": start_str,
+        "end": end_str,
+        "status_key": status_key,
+        "status_display": status_display,
+    })
+    save_monthly_records()
+
+    # If active poll date falls inside this range, update today's poll immediately too
+    if current_poll_date and start_dt <= current_poll_date <= end_dt:
+        await record_vote(target_person, status_key, status_display, is_admin_override=True)
+        await refresh_group_poll_message(context.bot)
+
+    await update.message.reply_text(
+        f"✅ **Pre-booked Leave Saved**\n"
+        f"• **Personnel:** `{target_person}`\n"
+        f"• **Dates:** `{start_str}` to `{end_str}`\n"
+        f"• **Status:** `{status_display}`\n"
+        f"_(Will auto-fill daily polls and skip 7:15 AM reminders)_",
+        parse_mode="Markdown"
+    )
+
+async def cancel_leave_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Clears pre-booked leave: /cancelleave or /cancelleave Zane"""
+    target_person = match_roster_by_text(context.args[0]) if context.args else resolve_roster_name(update.message.from_user)
+    if not target_person:
+        return
+    if target_person in PREBOOKED_LEAVES:
+        del PREBOOKED_LEAVES[target_person]
+        save_monthly_records()
+        await update.message.reply_text(f"🗑️ Cleared all pre-booked leave for `{target_person}`.", parse_mode="Markdown")
+    else:
+        await update.message.reply_text(f"ℹ️ No pre-booked leave found for `{target_person}`.", parse_mode="Markdown")
+
+# Feature 3: Admin Override / Proxy Marking (/mark)
+async def admin_mark_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Usage: /mark Zane MC  or  /mark Aliff TIME OFF Until 11 AM"""
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text(
+            "⚠️ **Usage:** `/mark <Name> <Status>`\nExample: `/mark Zane MC` or `/mark Aliff Late`",
+            parse_mode="Markdown"
+        )
+        return
+
+    target_person = match_roster_by_text(args[0])
+    if not target_person:
+        await update.message.reply_text(f"⚠️ `{args[0]}` is not in the 15-pax roster.", parse_mode="Markdown")
+        return
+
+    raw_status = " ".join(args[1:]).strip()
+    matched_key = next((k for k in STATUS_CONFIG if k.lower() == raw_status.lower()), None)
+    if matched_key:
+        status_key = matched_key
+        status_display = matched_key
+    elif raw_status.upper().startswith("TIME OFF"):
+        status_key = "TIME OFF"
+        detail = raw_status[8:].strip(" ()")
+        status_display = f"TIME OFF ({detail})" if detail else "TIME OFF"
+    else:
+        status_key = "Others"
+        status_display = f"Others ({raw_status})"
+
+    await record_vote(target_person, status_key, status_display, is_admin_override=True)
+    await refresh_group_poll_message(context.bot)
+
+    await update.message.reply_text(
+        f"🛠️ **Admin Override Logged:** `{target_person}` → `{status_display}`",
+        parse_mode="Markdown"
+    )
+
+async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE, force: bool = False):
     """Sends a clean dashboard report showing responses & non-responders for the 15-pax roster."""
+    global summary_sent_for_current_poll
+
     now_sgt = datetime.now(SGT)
+    today_iso = now_sgt.strftime("%Y-%m-%d")
+
+    # Feature 4: Skip SG Public Holidays automatically
+    if not force and today_iso in SG_PUBLIC_HOLIDAYS:
+        return
+
+    summary_sent_for_current_poll = True
     today_str = now_sgt.strftime("%A, %d %b %Y").upper()
 
     chat_id = TARGET_CHAT_ID
-    total_personnel = len(ROSTER)  # 15
+    total_personnel = len(ROSTER)
 
-    # Only keep entries belonging to the 15-pax roster
     valid_records = {name: attendance_records[name] for name in ROSTER if name in attendance_records}
     no_response_names = [name for name in ROSTER if name not in valid_records]
 
-    # Log NO RESPONSE into monthly tracker for today's date if not already voted
     report_dt = current_poll_date or now_sgt.date()
     month_key = report_dt.strftime("%Y-%m")
     day_key = report_dt.strftime("%Y-%m-%d")
@@ -554,7 +879,6 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Group records by status display
     categorized = {}
     present_count = 0
     leave_count = 0
@@ -573,7 +897,6 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
         else:
             leave_count += 1
 
-    # Calculate percentages based on 15 total strength
     present_pct = int((present_count / total_personnel) * 100)
     absent_pct = int(((leave_count + medical_count) / total_personnel) * 100)
     no_response_pct = int((no_response_count / total_personnel) * 100)
@@ -614,7 +937,6 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
         else:
             leave_entries.append(entry_str)
 
-    # Render Active Status Sections
     if present_entries:
         summary += "🟢 **PRESENT / ON DUTY**\n" + "\n\n".join(present_entries) + "\n\n"
 
@@ -624,12 +946,10 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
     if medical_entries:
         summary += "🔴 **MEDICAL / UNEXCUSED ABSENCE**\n" + "\n\n".join(medical_entries) + "\n\n"
 
-    # Explicitly list anyone from the 15 who has not responded
     if no_response_names:
         pending_str = ", ".join(f"`{n}`" for n in no_response_names)
         summary += f"⚠️ **NO RESPONSE ({no_response_count}):**\n    └ {pending_str}\n\n"
 
-    # Compact NIL Line
     nil_list = [key for key in STATUS_CONFIG if key not in recorded_keys]
     if nil_list:
         summary += f"⚪ **NIL REPORT:** `{', '.join(nil_list)}`\n\n"
@@ -646,14 +966,17 @@ async def send_consolidated_summary(context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# Voting Reminder 15 mins before summary (Fixed with HTML parse_mode)
-async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE):
+async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE, force: bool = False):
     """Sends a ping reminder to those who have not voted 15 minutes before the summary."""
+    today_iso = datetime.now(SGT).strftime("%Y-%m-%d")
+    if not force and today_iso in SG_PUBLIC_HOLIDAYS:
+        return
+
     responded_names = set(attendance_records.keys())
     non_responders = [name for name in ROSTER if name not in responded_names]
 
     if not non_responders:
-        return  # No reminder needed if everyone voted
+        return
 
     mentions = []
     for name in non_responders:
@@ -681,21 +1004,42 @@ async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         print(f"Failed to send reminder: {e}")
 
+async def send_backup_to_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int = BACKUP_ADMIN_ID):
+    """Feature 7: Sends monthly_attendance.json to admin DM so Render redeploys never lose data."""
+    if not os.path.exists(MONTHLY_DB_FILE):
+        save_monthly_records()
+    try:
+        with open(MONTHLY_DB_FILE, "rb") as f:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=f,
+                filename=f"attendance_backup_{datetime.now(SGT).strftime('%Y%m%d')}.json",
+                caption="💾 **Attendance Database Backup**\nForward this `.json` file back to the bot in DM anytime to restore.",
+                parse_mode="Markdown"
+            )
+    except Exception as e:
+        print(f"Backup failed: {e}")
+
 # 3. Command Handlers
 async def test_poll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manual trigger for poll message: /poll or /testpoll"""
-    await send_attendance_poll(context)
+    await send_attendance_poll(context, force=True)
 
 async def trigger_summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manual trigger for summary report: /summary or /testsummary"""
-    await send_consolidated_summary(context)
+    await send_consolidated_summary(context, force=True)
 
 async def test_reminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manual trigger to test the ping reminder: /testreminder"""
-    await send_voting_reminder(context)
+    await send_voting_reminder(context, force=True)
+
+async def my_stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    roster_name = resolve_roster_name(update.message.from_user)
+    if not roster_name:
+        return
+    await update.message.reply_text(f"```\n{get_personal_monthly_stats(roster_name)}\n```", parse_mode="Markdown")
+
+async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await send_backup_to_admin(context, chat_id=update.effective_chat.id)
 
 async def get_ids_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Prints captured Telegram IDs formatted for USER_ID_MAP: /getids"""
     lines = []
     for name in ROSTER:
         info = ROSTER_USER_INFO.get(name)
@@ -708,16 +1052,22 @@ async def get_ids_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 async def monthly_sheet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manual trigger for monthly sheet: /monthsheet"""
     await generate_and_send_monthly_sheet(context.bot, update.effective_chat.id)
 
 def main():
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # Callback & Command Handlers
+    # Callback & Voting Handlers
     app.add_handler(CallbackQueryHandler(handle_button_click))
     app.add_handler(CommandHandler("time", handle_custom_time_cmd))
     app.add_handler(CommandHandler("other", handle_custom_other_cmd))
+
+    # New Feature Commands
+    app.add_handler(CommandHandler("leave", prebook_leave_cmd))
+    app.add_handler(CommandHandler("cancelleave", cancel_leave_cmd))
+    app.add_handler(CommandHandler("mark", admin_mark_cmd))
+    app.add_handler(CommandHandler("mystats", my_stats_cmd))
+    app.add_handler(CommandHandler("backup", backup_cmd))
 
     # Manual triggers & utilities
     app.add_handler(CommandHandler(["poll", "testpoll"], test_poll_cmd))
@@ -725,6 +1075,9 @@ def main():
     app.add_handler(CommandHandler("testreminder", test_reminder_cmd))
     app.add_handler(CommandHandler("getids", get_ids_cmd))
     app.add_handler(CommandHandler("monthsheet", monthly_sheet_cmd))
+
+    # Restore backup JSON file uploaded in private chat
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_backup_restore_file))
 
     # Catch direct text messages in PM for "Others" or "Time Off"
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_private_text_reply))
@@ -750,6 +1103,13 @@ def main():
     scheduler.add_job(
         send_consolidated_summary,
         CronTrigger(day_of_week='mon,tue,wed,thu,fri', hour=7, minute=30, timezone=SGT),
+        kwargs={'context': app}
+    )
+
+    # 3. Weekly JSON Cloud Backup sent to Admin DM every Friday at 7:35 AM SGT
+    scheduler.add_job(
+        send_backup_to_admin,
+        CronTrigger(day_of_week='fri', hour=7, minute=35, timezone=SGT),
         kwargs={'context': app}
     )
 
