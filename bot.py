@@ -7,6 +7,7 @@ import random
 import logging
 import threading
 import requests
+import xml.etree.ElementTree as ET
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timedelta, date
 import pytz
@@ -301,6 +302,7 @@ ORD_DATES = monthly_records.setdefault("_ord_dates", {})
 RETIRED_MEMBERS = monthly_records.setdefault("_retired_members", [])
 VOTE_SPEED_LOG = monthly_records.setdefault("_vote_speeds", {})
 WEEKLY_FUN_STATE = monthly_records.setdefault("_weekly_fun_poll", {"last_week": "", "used_indices": []})
+KRITCH_BTS_STATE = monthly_records.setdefault("_kritch_bts_news", {"last_week": "", "seen_titles": []})
 
 for uid, r_name in USER_ID_MAP.items():
     ROSTER_USER_INFO.setdefault(r_name, {"id": uid, "username": None})
@@ -329,6 +331,104 @@ def get_active_roster(check_date: date = None) -> list[str]:
 def escape_md(text: str) -> str:
     """Strips Markdown control characters from user-entered strings so Telegram never rejects messages."""
     return text.replace("*", "").replace("_", " ").replace("`", "'")
+
+def fetch_latest_bts_news() -> tuple[str, str]:
+    """Fetches the latest BTS news headline (tour, collab, album, ambassador) from Google News RSS."""
+    rss_urls = [
+        "https://news.google.com/rss/search?q=%22BTS%22+(ARMY+OR+concert+OR+tour+OR+album+OR+collab+OR+ambassador+OR+Jungkook+OR+V+OR+Jimin+OR+Jin+OR+RM+OR+Suga+OR+j-hope)+when:7d&hl=en-SG&gl=SG&ceid=SG:en",
+        "https://news.google.com/rss/search?q=BTS+K-pop+when:7d&hl=en-US&gl=US&ceid=US:en",
+    ]
+    seen = set(KRITCH_BTS_STATE.get("seen_titles", []))
+
+    for url in rss_urls:
+        try:
+            resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.content)
+            items = root.findall(".//item")
+            if not items:
+                continue
+
+            # Prefer an unseen headline first
+            chosen_item = None
+            for item in items[:12]:
+                raw_title = (item.findtext("title") or "").strip()
+                if raw_title and raw_title not in seen:
+                    chosen_item = item
+                    break
+
+            if chosen_item is None:
+                chosen_item = items[0]
+
+            raw_title = (chosen_item.findtext("title") or "").strip()
+            link = (chosen_item.findtext("link") or "").strip()
+            source = (chosen_item.findtext("source") or "K-Pop News").strip()
+
+            # Strip trailing " - Source Name" from Google News titles if present
+            clean_title = raw_title.rsplit(" - ", 1)[0].strip() if " - " in raw_title else raw_title
+
+            if raw_title:
+                seen_list = KRITCH_BTS_STATE.setdefault("seen_titles", [])
+                if raw_title not in seen_list:
+                    seen_list.append(raw_title)
+                    if len(seen_list) > 30:
+                        del seen_list[:-30]
+
+            msg = (
+                f"💜 <b>OFFICIAL ARMY BRIEFING FOR KRITCHANON</b> 💜\n"
+                f"═══════════════════════════\n"
+                f"📢 <b>Kritch just voted, so here is your mandatory weekly BTS update:</b>\n\n"
+                f"📰 <b>{html.escape(clean_title)}</b>\n"
+                f"🏷️ <i>Source: {html.escape(source)}</i>\n"
+                f"🔗 <a href=\"{html.escape(link)}\">Read Full Update</a>\n"
+                f"───────────────────────────\n"
+                f"<i>Borahae, Pontoon Coy!</i> 🫰✨"
+            )
+            return msg, raw_title
+        except Exception as e:
+            logger.warning(f"BTS news fetch failed on {url}: {e}")
+
+    fallback = (
+        "💜 <b>OFFICIAL ARMY BRIEFING FOR KRITCHANON</b> 💜\n"
+        "═══════════════════════════\n"
+        "📢 <b>Kritch just voted!</b> Remember to stream BTS today and stay hydrated on the pontoon.\n"
+        "<i>Borahae, Pontoon Coy!</i> 🫰✨"
+    )
+    return fallback, ""
+
+async def maybe_send_kritch_bts_update(bot, roster_name: str, force: bool = False):
+    """Once per ISO week randomly when Kritchanon votes, drops the latest BTS update in the group."""
+    if not force and roster_name != "Kritchanon":
+        return
+
+    now_sgt = datetime.now(SGT)
+    today_dt = now_sgt.date()
+    iso_year, iso_week, _ = today_dt.isocalendar()
+    week_key = f"{iso_year}-W{iso_week:02d}"
+
+    if not force:
+        # Hard cap: at most once per week
+        if KRITCH_BTS_STATE.get("last_week") == week_key:
+            return
+
+        # ~35% random chance on Mon–Thu votes; guaranteed (100%) on Friday so it always triggers once a week
+        is_friday_or_later = today_dt.weekday() >= 4
+        if not is_friday_or_later and random.random() >= 0.35:
+            return
+
+    KRITCH_BTS_STATE["last_week"] = week_key
+    msg_html, _ = fetch_latest_bts_news()
+    save_monthly_records()
+
+    try:
+        await bot.send_message(
+            chat_id=TARGET_CHAT_ID,
+            text=msg_html,
+            parse_mode="HTML",
+            disable_web_page_preview=False
+        )
+    except TelegramError as e:
+        logger.warning(f"Failed to send BTS update: {e}")
 
 def fetch_sg_sailing_weather(header_title: str = "WHOLE-DAY SAILING & WEATHER FORECAST") -> str:
     """Fetches NEA 24-hour Singapore weather forecast, wind speed/direction, and CAT 1 risk for sailing."""
@@ -653,6 +753,14 @@ async def record_vote(roster_name: str, status_key: str, status_display: str, bo
         VOTE_SPEED_LOG.setdefault(month_key, {}).setdefault(roster_name, []).append(elapsed)
 
     save_monthly_records()
+
+    # Randomly once a week when Kritchanon votes, post the latest BTS update
+    if bot and not is_admin_override and is_first_vote_today and roster_name == "Kritchanon":
+        await maybe_send_kritch_bts_update(bot, roster_name)
+
+    # Automatically sync silent JSON backup on every user vote so Render restarts never wipe votes
+    if bot and not is_admin_override:
+        await trigger_silent_cloud_backup(bot, f"Vote {roster_name}")
 
     if bot and summary_sent_for_current_poll and not is_admin_override and prev_status != status_display:
         try:
@@ -986,15 +1094,27 @@ async def send_attendance_poll(context: ContextTypes.DEFAULT_TYPE, force: bool =
     cleanup_expired_records(now_sgt.date())
 
     month_key = target_date.strftime("%Y-%m")
+    saved_day_votes = monthly_records.get(month_key, {}).get(target_iso, {})
+
     for person in ROSTER:
         if is_member_ord_on_date(person, target_date):
             monthly_records.setdefault(month_key, {}).setdefault(target_iso, {})[person] = "ORD"
             continue
 
+        # 1. Reload any vote already recorded for this date (survives backup restore + /poll)
+        prev_disp = saved_day_votes.get(person)
+        if prev_disp and prev_disp not in ("-", "PH", "ORD", "NO RESPONSE"):
+            base_key = prev_disp.split(" (")[0]
+            if base_key not in STATUS_CONFIG:
+                base_key = "Others"
+            await record_vote(person, base_key, prev_disp, is_admin_override=True)
+            continue
+
+        # 2. Otherwise check multi-day prebooked leaves
         prebooked = get_prebooked_status_for_date(person, target_date)
         if prebooked:
             st_key, st_disp = prebooked
-            await record_vote(person, st_key, st_disp)
+            await record_vote(person, st_key, st_disp, is_admin_override=True)
 
     msg = await context.bot.send_message(
         chat_id=TARGET_CHAT_ID,
@@ -1801,7 +1921,7 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
         monthly_records.update(restored)
         save_monthly_records()
 
-        global ROSTER_USER_INFO, PREBOOKED_LEAVES, MEDICAL_STATUSES, ORD_DATES, RETIRED_MEMBERS, VOTE_SPEED_LOG, WEEKLY_FUN_STATE
+        global ROSTER_USER_INFO, PREBOOKED_LEAVES, MEDICAL_STATUSES, ORD_DATES, RETIRED_MEMBERS, VOTE_SPEED_LOG, WEEKLY_FUN_STATE, KRITCH_BTS_STATE
         ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
         PREBOOKED_LEAVES = monthly_records.setdefault("_prebooked_leaves", {})
         MEDICAL_STATUSES = monthly_records.setdefault("_medical_statuses", {})
@@ -1809,6 +1929,7 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
         RETIRED_MEMBERS = monthly_records.setdefault("_retired_members", [])
         VOTE_SPEED_LOG = monthly_records.setdefault("_vote_speeds", {})
         WEEKLY_FUN_STATE = monthly_records.setdefault("_weekly_fun_poll", {"last_week": "", "used_indices": []})
+        KRITCH_BTS_STATE = monthly_records.setdefault("_kritch_bts_news", {"last_week": "", "seen_titles": []})
         for name, info in ROSTER_USER_INFO.items():
             if isinstance(info, dict) and info.get("id"):
                 USER_ID_MAP[info["id"]] = name
@@ -2170,6 +2291,11 @@ async def weather_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("⚠️ Could not fetch NEA weather forecast right now. Please try again shortly.")
 
+async def bts_news_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manually triggers the latest BTS news briefing anytime."""
+    msg_html, _ = fetch_latest_bts_news()
+    await update.message.reply_text(msg_html, parse_mode="HTML", disable_web_page_preview=False)
+
 async def fun_poll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Manually triggers a random FCTU/Pontoon sarcastic poll anytime."""
     await launch_fun_poll(context.bot, update.effective_chat.id)
@@ -2449,6 +2575,7 @@ def main():
     app.add_handler(CommandHandler("rejoin", rejoin_member_cmd))
     app.add_handler(CommandHandler("streaks", streaks_cmd))
     app.add_handler(CommandHandler("weather", weather_cmd))
+    app.add_handler(CommandHandler(["bts", "army"], bts_news_cmd))
     app.add_handler(CommandHandler(["funpoll", "pledge", "pontoon"], fun_poll_cmd))
     app.add_handler(CommandHandler("sacrifice", sacrifice_poll_cmd))
     app.add_handler(CommandHandler("kiss", kiss_poll_cmd))
