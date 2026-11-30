@@ -285,13 +285,6 @@ def load_monthly_records():
             logger.warning(f"Could not load {MONTHLY_DB_FILE}: {e}")
     return {}
 
-def save_monthly_records():
-    try:
-        with open(MONTHLY_DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(monthly_records, f, indent=2)
-    except Exception as e:
-        logger.warning(f"Could not save {MONTHLY_DB_FILE}: {e}")
-
 monthly_records = load_monthly_records()
 
 # Persistent sub-stores inside monthly_attendance.json
@@ -308,6 +301,22 @@ for uid, r_name in USER_ID_MAP.items():
     ROSTER_USER_INFO.setdefault(r_name, {"id": uid, "username": None})
 for r_name, ord_str in DEFAULT_ORD_DATES.items():
     ORD_DATES.setdefault(r_name, ord_str)
+
+def save_monthly_records():
+    """Explicitly syncs all in-memory stores into monthly_records and writes to disk."""
+    monthly_records["_user_info"] = ROSTER_USER_INFO
+    monthly_records["_prebooked_leaves"] = PREBOOKED_LEAVES
+    monthly_records["_medical_statuses"] = MEDICAL_STATUSES
+    monthly_records["_ord_dates"] = ORD_DATES
+    monthly_records["_retired_members"] = RETIRED_MEMBERS
+    monthly_records["_vote_speeds"] = VOTE_SPEED_LOG
+    monthly_records["_weekly_fun_poll"] = WEEKLY_FUN_STATE
+    monthly_records["_kritch_bts_news"] = KRITCH_BTS_STATE
+    try:
+        with open(MONTHLY_DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(monthly_records, f, indent=2)
+    except Exception as e:
+        logger.warning(f"Could not save {MONTHLY_DB_FILE}: {e}")
 
 def is_non_working_day(check_dt: date) -> bool:
     """Returns True on Saturday, Sunday, or any Singapore Public Holiday."""
@@ -349,7 +358,6 @@ def fetch_latest_bts_news() -> tuple[str, str]:
             if not items:
                 continue
 
-            # Prefer an unseen headline first
             chosen_item = None
             for item in items[:12]:
                 raw_title = (item.findtext("title") or "").strip()
@@ -364,7 +372,6 @@ def fetch_latest_bts_news() -> tuple[str, str]:
             link = (chosen_item.findtext("link") or "").strip()
             source = (chosen_item.findtext("source") or "K-Pop News").strip()
 
-            # Strip trailing " - Source Name" from Google News titles if present
             clean_title = raw_title.rsplit(" - ", 1)[0].strip() if " - " in raw_title else raw_title
 
             if raw_title:
@@ -407,11 +414,9 @@ async def maybe_send_kritch_bts_update(bot, roster_name: str, force: bool = Fals
     week_key = f"{iso_year}-W{iso_week:02d}"
 
     if not force:
-        # Hard cap: at most once per week
         if KRITCH_BTS_STATE.get("last_week") == week_key:
             return
 
-        # ~35% random chance on Mon–Thu votes; guaranteed (100%) on Friday so it always triggers once a week
         is_friday_or_later = today_dt.weekday() >= 4
         if not is_friday_or_later and random.random() >= 0.35:
             return
@@ -538,7 +543,6 @@ async def send_midday_weather_update(context: ContextTypes.DEFAULT_TYPE, force: 
 def save_user_info(roster_name: str, user_id: int, username: str | None):
     USER_ID_MAP[user_id] = roster_name
     ROSTER_USER_INFO[roster_name] = {"id": user_id, "username": username}
-    monthly_records["_user_info"] = ROSTER_USER_INFO
     save_monthly_records()
 
 async def trigger_silent_cloud_backup(bot, reason: str = "Auto-Sync"):
@@ -559,7 +563,11 @@ async def trigger_silent_cloud_backup(bot, reason: str = "Auto-Sync"):
                 chat_id=BACKUP_ADMIN_ID,
                 document=f,
                 filename=f"attendance_backup_{datetime.now(SGT).strftime('%Y%m%d_%H%M')}.json",
-                caption=f"💾 *Auto-Backup ({escape_md(reason)})*\n_Forward this file back here if Render restarts._",
+                caption=(
+                    f"💾 *Auto-Backup ({escape_md(reason)})*\n"
+                    f"• ORD dates: `{len(ORD_DATES)}` | Leave bookings: `{sum(len(v) for v in PREBOOKED_LEAVES.values())}`\n"
+                    f"_Forward this file back here if Render restarts._"
+                ),
                 disable_notification=True,
                 parse_mode="Markdown"
             )
@@ -1919,7 +1927,6 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
 
         monthly_records.clear()
         monthly_records.update(restored)
-        save_monthly_records()
 
         global ROSTER_USER_INFO, PREBOOKED_LEAVES, MEDICAL_STATUSES, ORD_DATES, RETIRED_MEMBERS, VOTE_SPEED_LOG, WEEKLY_FUN_STATE, KRITCH_BTS_STATE
         ROSTER_USER_INFO = monthly_records.setdefault("_user_info", {})
@@ -1933,6 +1940,8 @@ async def handle_backup_restore_file(update: Update, context: ContextTypes.DEFAU
         for name, info in ROSTER_USER_INFO.items():
             if isinstance(info, dict) and info.get("id"):
                 USER_ID_MAP[info["id"]] = name
+
+        save_monthly_records()
 
         await update.message.reply_text(
             f"✅ *Backup Restored!*\n"
@@ -2506,15 +2515,18 @@ async def send_voting_reminder(context: ContextTypes.DEFAULT_TYPE, force: bool =
         logger.warning(f"Failed to send reminder: {e}")
 
 async def send_backup_to_admin(context: ContextTypes.DEFAULT_TYPE, chat_id: int = BACKUP_ADMIN_ID):
-    if not os.path.exists(MONTHLY_DB_FILE):
-        save_monthly_records()
+    save_monthly_records()  # Always flush latest ORD, OL, LL, statuses, and votes to disk first
     try:
         with open(MONTHLY_DB_FILE, "rb") as f:
             await context.bot.send_document(
                 chat_id=chat_id,
                 document=f,
-                filename=f"attendance_backup_{datetime.now(SGT).strftime('%Y%m%d')}.json",
-                caption="💾 *Attendance Database Backup*\nForward this `.json` file back to the bot in DM anytime to restore.",
+                filename=f"attendance_backup_{datetime.now(SGT).strftime('%Y%m%d_%H%M')}.json",
+                caption=(
+                    f"💾 *Attendance Database Backup*\n"
+                    f"• ORD dates: `{len(ORD_DATES)}` | Leave bookings: `{sum(len(v) for v in PREBOOKED_LEAVES.values())}`\n"
+                    f"Forward this `.json` file back to the bot in DM anytime to restore."
+                ),
                 disable_notification=True,
                 parse_mode="Markdown"
             )
