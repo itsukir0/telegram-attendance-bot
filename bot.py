@@ -81,6 +81,11 @@ USER_ID_MAP = {
     6298329418: "Kenneth",
 }
 
+# Nickname / Telegram display-name aliases -> Canonical ROSTER name
+NAME_ALIASES = {
+    "kritch": "Kritchanon",
+}
+
 # Optional hardcoded ORD dates ("YYYY-MM-DD") - also saved dynamically via /setord
 DEFAULT_ORD_DATES = {
     # Example: "Kenneth": "2027-06-19",
@@ -473,6 +478,8 @@ async def trigger_silent_cloud_backup(bot, reason: str = "Auto-Sync"):
 
 def match_roster_by_text(name_input: str) -> str | None:
     cleaned = name_input.strip().lower()
+    if cleaned in NAME_ALIASES:
+        return NAME_ALIASES[cleaned]
     for r_name in ROSTER:
         if r_name.lower() == cleaned or r_name.split()[0].lower() == cleaned:
             return r_name
@@ -510,6 +517,11 @@ def resolve_roster_name(user) -> str | None:
             or first_token in full_name
             or (username and (target in username or compact_target in compact_user or first_token in username))
         ):
+            save_user_info(roster_name, user.id, user.username)
+            return roster_name
+
+    for alias, roster_name in NAME_ALIASES.items():
+        if alias in full_name or (username and alias in username):
             save_user_info(roster_name, user.id, user.username)
             return roster_name
 
