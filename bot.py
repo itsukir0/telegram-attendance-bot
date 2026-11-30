@@ -73,6 +73,7 @@ ROSTER = [
     "Adriel",
     "Monnappa",
     "Thalmus Puar",
+    "Kritchanon",
 ]
 
 # Paste the output of /getids here so IDs survive fresh Render deploys
